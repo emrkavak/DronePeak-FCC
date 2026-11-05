@@ -1,0 +1,20 @@
+{
+  "name": "4G Activation (legacy 128-frame sweep)",
+  "description": "Legacy 128-frame sweep kept for old RC Pro 2 firmware. Frame i uses cmd_id=i with the aircraft serial embedded in every payload. This is not the preferred path: the targeted 4g.json request is the one that actually asks the WLM to switch live-view mode.",
+  "sender": 2,
+  "sender_desc": "CAMERA, index 0",
+  "cmd_type": 0,
+  "cmd_type_desc": "Request, NO_ACK_NEEDED, no encryption",
+  "rounds": 1,
+  "inter_frame_delay_ms": 10,
+  "inter_round_delay_ms": 0,
+  "read_window_ms": 80,
+  "frame_count": 128,
+  "cmd_set": 81,
+  "cmd_id_start": 0,
+  "dst": 238,
+  "dst_desc": "OFDM_GROUND, index 7",
+  "payload_prefix_hex": "000001",
+  "payload_serial_encoding": "ascii",
+  "note": "Each frame's payload is a 3-byte prefix (00 00 01) followed by the ASCII aircraft serial. Frame i has cmd_id=i (0..127). The serial is read from the controller at runtime."
+}

@@ -75,11 +75,74 @@ object Profiles {
     }
 
     /**
-     * Builds the 4G activation profile at runtime. Unlike static profiles,
-     * 4G frames include the aircraft serial in each payload.
+     * Builds the targeted 4G activation profile at runtime.
+     *
+     * The controller accepts exactly one meaningful request for cellular
+     * live view: `wlm_service_mode_switch_req` (cmd_set 0x51, cmd_id 0x1A)
+     * with a `00 00 01` prefix (LIVEVIEW service, HYBRID mode) followed by
+     * the full 1581... aircraft serial. Sending the old 128-frame sweep is
+     * not equivalent: it used the wrong mode byte on the one meaningful ID
+     * and addressed 46 IDs that have no handler.
+     *
+     * This profile is read from the bundled asset, never from the
+     * `filesDir/upstream_profiles` override. A stale 128-frame override must
+     * not silently replace the targeted request. The loader is fail-closed:
+     * any deviation from the known-good shape throws instead of sending a
+     * different command to the aircraft.
      */
     fun load4g(context: Context, aircraftSerial: String): Profile {
-        val json = readProfileJson(context, "4g.json")
+        val json = readAsset(context, "profiles/4g.json")
+        val obj = JSONObject(json)
+
+        val sender = obj.getInt("sender")
+        val cmdType = obj.getInt("cmd_type")
+        val rounds = obj.getInt("rounds")
+        val interFrame = obj.optLong("inter_frame_delay_ms", 10)
+        val interRound = obj.optLong("inter_round_delay_ms", 0)
+        val readWindow = obj.optInt("read_window_ms", 80)
+
+        val cmdSet = obj.getInt("cmd_set")
+        val dst = obj.getInt("dst")
+        val prefix = hexToBytes(obj.getString("payload_prefix_hex"))
+        val ids = obj.getJSONArray("cmd_ids")
+
+        require(rounds == 1) { "4G profile must send exactly one round" }
+        require(sender == 0x02) { "4G profile sender must be CAMERA (0x02)" }
+        require(cmdType == 0x00) { "4G profile must be a no-ack request" }
+        require(cmdSet == 0x51) { "4G profile cmd_set must be 0x51" }
+        require(dst == 0xEE) { "4G profile dst must be OFDM_GROUND (0xEE)" }
+        require(ids.length() == 1 && ids.getInt(0) == 0x1A) {
+            "4G profile must contain exactly cmd_id 0x1A"
+        }
+        require(prefix.contentEquals(byteArrayOf(0x00, 0x00, 0x01))) {
+            "4G profile prefix must be 00 00 01 (LIVEVIEW + HYBRID)"
+        }
+
+        val serialBytes = aircraftSerial.toByteArray(Charsets.US_ASCII)
+        val payload = ByteArray(prefix.size + serialBytes.size)
+        System.arraycopy(prefix, 0, payload, 0, prefix.size)
+        System.arraycopy(serialBytes, 0, payload, prefix.size, serialBytes.size)
+
+        val frame = DumlBuilder().buildFrame(DumlFrame(
+            sender = sender,
+            cmdType = cmdType,
+            cmdSet = cmdSet,
+            cmdId = 0x1A,
+            dst = dst,
+            payload = payload
+        ))
+
+        return Profile(sender, cmdType, rounds, interFrame, interRound, readWindow, false, 40009, listOf(frame))
+    }
+
+    /**
+     * Builds the legacy 128-frame 4G sweep. Kept only as an explicit
+     * compatibility path for old RC Pro 2 firmware; the targeted [load4g]
+     * request is the default. Reads the bundled asset for the same reason
+     * as [load4g] — a stale profile override must not change it.
+     */
+    fun load4gLegacy(context: Context, aircraftSerial: String): Profile {
+        val json = readAsset(context, "profiles/4g_legacy.json")
         val obj = JSONObject(json)
 
         val sender = obj.getInt("sender")
@@ -95,13 +158,14 @@ object Profiles {
         val dst = obj.getInt("dst")
         val prefix = hexToBytes(obj.getString("payload_prefix_hex"))
 
-        // Build the payload: prefix + ASCII serial
+        require(frameCount in 1..128) { "Legacy 4G profile frame_count out of range" }
+        require(prefix.size == 3) { "Legacy 4G profile prefix must be 3 bytes" }
+
         val serialBytes = aircraftSerial.toByteArray(Charsets.US_ASCII)
         val payload = ByteArray(prefix.size + serialBytes.size)
         System.arraycopy(prefix, 0, payload, 0, prefix.size)
         System.arraycopy(serialBytes, 0, payload, prefix.size, serialBytes.size)
 
-        // Generate all 128 frames
         val builder = DumlBuilder()
         val frames = (0 until frameCount).map { i ->
             builder.buildFrame(DumlFrame(

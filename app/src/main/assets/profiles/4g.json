@@ -1,6 +1,6 @@
 {
-  "name": "4G Activation",
-  "description": "Enables 4G transmission on the aircraft. 128 frames with the aircraft serial embedded in each payload. Sent in a single round with 10ms between frames.",
+  "name": "4G Activation (targeted WLM switch)",
+  "description": "Asks the WLM to switch the live-view service to HYBRID (cellular) mode for one aircraft serial. This is the only command the controller acts on: the old 128-frame sweep was mostly a no-op because it used the wrong mode flag and addressed IDs with no handler.",
   "sender": 2,
   "sender_desc": "CAMERA, index 0",
   "cmd_type": 0,
@@ -9,12 +9,11 @@
   "inter_frame_delay_ms": 10,
   "inter_round_delay_ms": 0,
   "read_window_ms": 80,
-  "frame_count": 128,
+  "cmd_ids": [26],
   "cmd_set": 81,
-  "cmd_id_start": 0,
   "dst": 238,
   "dst_desc": "OFDM_GROUND, index 7",
   "payload_prefix_hex": "000001",
   "payload_serial_encoding": "ascii",
-  "note": "Each frame's payload is a 3-byte prefix (00 00 01) followed by the ASCII aircraft serial; the third prefix byte is the activation flag (00 = off, 01 = on). Frame i has cmd_id=i (0..127). The serial is read from the controller at runtime via probeSerial()."
+  "note": "cmd_set 0x51 / cmd_id 0x1A is wlm_service_mode_switch_req. Payload: ver=00, service_type=00 (SERVICE_LIVEVIEW), mode=01 (LIVEVIEW_HYBIRD), then the full 1581... aircraft serial as the target SN."
 }
