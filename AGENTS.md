@@ -111,12 +111,23 @@ inside `FccViewModel`, where building the string needs the current language at c
   432x768dp, 960x540dp and 540x960dp, plus a larger representative window. The root uses a rail from 600dp width;
   Control uses two columns when its remaining width is at least 540dp. Short landscape windows use 560dp/460dp thresholds and one row of tools. All main controls stay reachable without scrolling;
   secondary feedback can scroll in its own bounded area.
-- Design rules, applied deliberately: flat surfaces, 1dp hairline borders, one corner radius (12dp), **no gradients
-  and no glow**, colour only ever spent on meaning, uppercase wide-tracked micro-labels, monospace for technical
-  values, no emoji. Do not reintroduce translucent tinted containers or gradient-filled buttons.
+- Design rules, applied deliberately (all tokens live in `DesignTokens.kt`, object `DP`): flat tonal surfaces
+  (Night → Surface → Raised), 1dp hairline borders, two corner radii (16dp containers, 12dp controls), **no gradients
+  and no glow**, colour only ever spent on meaning (mint = FCC, sky = link, amber = update, coral = error/destructive),
+  sentence-case micro-labels, monospace for technical values, no emoji. Icons are the `Icons.Rounded` set.
+  Buttons come in three tiers sharing one geometry (56dp pill, 28dp corners, icon + 10dp + label): primary (filled with
+  the meaning colour, icon in a dark circular badge), secondary (tonal, no border, icon carries the colour) and
+  destructive (Danger outline only).
+  Use `Action(... outlined = true)` for secondary; passing `Danger` makes it destructive. Do not reintroduce translucent tinted
+  containers or gradient-filled buttons, and do not hard-code colours outside `DP`.
 - A disabled control must say why. `Controls` and `AircraftPanel` render busy/link reasons directly from state.
   Keepalive holds the lock for a few hundred milliseconds every two seconds, so blocked controls are a common state,
   not an edge case. LED actions remain available during FCC contention because they target a separate port.
+- **Aircraft picture is a manual, presentation-only choice** (`DroneModels.kt`, picked on the Info page, stored under the
+  `drone_model` pref). The app does not detect the model — a full factory serial has no model code — and the caption
+  stays "illustrative". Never feed it into `FccViewModel`/`HardwareLock`, and never claim a connected model. Product
+  photos have white backgrounds, so they render on a white stage. Drawable names must be lowercase, digits and `_`
+  only, or `mergeDebugResources` fails the whole build.
 - Minimum touch target 48dp; primary actions 56dp. The controller is held one-handed, often gloved.
 
 ## Testing constraints

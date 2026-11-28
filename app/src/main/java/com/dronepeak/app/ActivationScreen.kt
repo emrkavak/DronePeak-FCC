@@ -5,6 +5,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -46,14 +47,14 @@ import kotlinx.coroutines.launch
 internal fun ActivationScreen(state: AppState, activate: (String) -> Unit, clearError: () -> Unit,
     setLanguage: (AppLanguage) -> Unit, exit: () -> Unit) {
     val ui = TextCatalog.ui(state.language)
-    val background = Color(0xFF101315)
-    val panel = Color(0xFF191E22)
-    val line = Color(0xFF38434B)
-    val ink = Color(0xFFF2F5F6)
-    val muted = Color(0xFFADB9C1)
-    val accent = Color(0xFF87CFEA)
-    val danger = Color(0xFFFF9A9E)
-    val radius = RoundedCornerShape(12.dp)
+    val background = DP.Night
+    val panel = DP.Surface
+    val line = DP.Hairline
+    val ink = DP.Ink
+    val muted = DP.Muted
+    val accent = DP.Sky
+    val danger = DP.Coral
+    val radius = DP.ControlShape
     var code by rememberSaveable { mutableStateOf("") }
     var focused by remember { mutableStateOf(false) }
     val bringIntoView = remember { BringIntoViewRequester() }
@@ -68,11 +69,21 @@ internal fun ActivationScreen(state: AppState, activate: (String) -> Unit, clear
     }
     BackHandler(onBack = exit)
     val controls: @Composable () -> Unit = {
+        // Exit on the left, language switch on the right as one segmented pill: the selected
+        // language is filled, the other is flat. All pills share a 40dp visual height.
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = exit, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text(ui.exit) }
-            AppLanguage.entries.forEach { language ->
-                TextButton(onClick = { setLanguage(language) }, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(language.shortName, color = if (state.language == language) ink else muted)
+            TextButton(onClick = exit, modifier = Modifier.heightIn(min = 48.dp)) { Text(ui.exit, color = muted) }
+            Spacer(Modifier.weight(1f))
+            Row(Modifier.clip(androidx.compose.foundation.shape.CircleShape).background(DP.Raised).padding(3.dp)) {
+                AppLanguage.entries.forEach { language ->
+                    val selected = state.language == language
+                    Box(Modifier.heightIn(min = 40.dp).widthIn(min = 52.dp)
+                        .clip(androidx.compose.foundation.shape.CircleShape)
+                        .background(if (selected) accent else Color.Transparent)
+                        .clickable { setLanguage(language) }, contentAlignment = Alignment.Center) {
+                        Text(language.shortName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+                            color = if (selected) background else muted)
+                    }
                 }
             }
         }
@@ -89,7 +100,7 @@ internal fun ActivationScreen(state: AppState, activate: (String) -> Unit, clear
         }
     }
     val card: @Composable () -> Unit = {
-        Surface(color = panel, shape = radius, border = BorderStroke(1.dp, line)) {
+        Surface(color = panel, shape = DP.PanelShape, border = BorderStroke(1.dp, line)) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(ui.activationTitle, color = ink, fontWeight = FontWeight.SemiBold,
@@ -100,7 +111,7 @@ internal fun ActivationScreen(state: AppState, activate: (String) -> Unit, clear
                     color = if (state.activationFailed) danger else muted, fontSize = 12.sp, lineHeight = 18.sp,
                     modifier = Modifier.heightIn(min = 36.dp))
                 Column(Modifier.bringIntoViewRequester(bringIntoView), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(ui.activationCode.uppercase(), color = muted, fontSize = 10.sp, letterSpacing = 1.sp)
+                    Text(ui.activationCode, color = muted, fontSize = 11.sp, letterSpacing = 0.2.sp)
                     BasicTextField(value = code, onValueChange = { value ->
                         val next = value.filter { it in '0'..'9' }.take(6)
                         if (next != code) { code = next; clearError() }
@@ -118,8 +129,9 @@ internal fun ActivationScreen(state: AppState, activate: (String) -> Unit, clear
                                 Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     repeat(6) { index ->
                                         val active = focused && index == code.length.coerceAtMost(5)
-                                        Box(Modifier.weight(1f).fillMaxHeight().background(background, radius)
-                                            .border(1.dp, if (state.activationFailed) danger else if (active) accent else line, radius),
+                                        Box(Modifier.weight(1f).fillMaxHeight().background(DP.Raised, radius)
+                                            .border(if (active || state.activationFailed) 2.dp else 1.dp,
+                                                if (state.activationFailed) danger else if (active) accent else line, radius),
                                             contentAlignment = Alignment.Center) {
                                             Text(code.getOrNull(index)?.toString().orEmpty(), color = ink,
                                                 fontFamily = FontFamily.Monospace, fontSize = 24.sp)
@@ -133,7 +145,11 @@ internal fun ActivationScreen(state: AppState, activate: (String) -> Unit, clear
                         color = muted, fontSize = 12.sp, lineHeight = 18.sp,
                         modifier = Modifier.heightIn(min = 18.dp))
                     Button(onClick = { activate(code) }, enabled = code.length == 6,
-                        modifier = Modifier.fillMaxWidth().height(56.dp), shape = radius) { Text(ui.activate) }
+                        modifier = Modifier.fillMaxWidth().height(56.dp), shape = radius,
+                        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = background,
+                            disabledContainerColor = DP.Raised, disabledContentColor = muted)) {
+                        Text(ui.activate, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
