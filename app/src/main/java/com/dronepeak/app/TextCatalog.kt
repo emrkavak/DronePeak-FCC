@@ -167,14 +167,7 @@ data class UiText(
     val sourceGithub: String,
     val license: String,
     val redownload: String,
-    val browserUnavailable: String,
-    val fourGDiagnostics: String,
-    val fourGDiagnosticsHint: String,
-    val runFourGDiagnostics: String,
-    val copyFourGDiagnostics: String,
-    val diagnosticsCopied: String,
-    val fourGLegacy: String,
-    val fourGLegacyHint: String
+    val browserUnavailable: String
 )
 
 object TextCatalog {
@@ -200,19 +193,6 @@ object TextCatalog {
         "4G needs the aircraft connected. Power on the drone, link it, and tap Connect first." to "4G için hava aracı bağlantısı gerekiyor. Drone’u aç, kumandayla eşleştir ve Bağlan’a bas.",
         "4G activation aborted — 4G socket /duss/mb/0x205 not connectable (no dongle?)" to "4G gönderimi durduruldu — /duss/mb/0x205 soketine bağlanılamadı (dongle bağlı mı?)",
         "All activation frames written successfully — check 4G status on the aircraft." to "Tüm aktivasyon frameleri yazıldı — 4G durumunu hava aracından kontrol et.",
-        "Preparing targeted 4G switch (0x51:0x1A)..." to "Hedefli 4G anahtarı hazırlanıyor (0x51:0x1A)...",
-        "Preparing legacy 128-frame 4G sweep..." to "Eski 128-frame 4G taraması hazırlanıyor...",
-        "4G needs the full aircraft serial (1581...). Power on and link the drone, or enter it manually in Device Info." to "4G için tam hava aracı seri numarası (1581...) gerekiyor. Drone’u açıp bağla veya Cihaz Bilgisi’nde elle gir.",
-        "4G DUSS endpoint /duss/mb/0x205 is not reachable. Run 4G Diagnostics and share the report." to "4G DUSS uç noktası /duss/mb/0x205 erişilebilir değil. 4G Teşhis’i çalıştırıp raporu paylaş.",
-        "4G apply failed while writing to the DUSS endpoint: " to "4G gönderimi DUSS uç noktasına yazarken başarısız oldu: ",
-        "4G switch request ACCEPTED by the controller. Check the 4G status on the aircraft." to "4G anahtar isteği kumanda tarafından KABUL EDİLDİ. 4G durumunu hava aracından kontrol et.",
-        "4G switch REFUSED by the controller: the LTE link is not available yet. Pair and activate the Cellular Dongle 2 first, then retry." to "4G anahtar isteği kumanda tarafından REDDEDİLDİ: LTE bağlantısı henüz hazır değil. Önce Cellular Dongle 2’yi eşleştirip etkinleştir, sonra tekrar dene.",
-        "4G request rejected as invalid by the controller. Please report this response." to "4G isteği kumanda tarafından geçersiz sayıldı. Lütfen bu yanıtı bildir.",
-        "4G request answered: " to "4G yanıtı: ",
-        "The controller returned an empty 4G response. The protocol may have changed; please report this result." to "Kumanda boş 4G yanıtı döndürdü. Protokol değişmiş olabilir; lütfen bu sonucu bildir.",
-        "Frame written, but no response within the read window — 4G status is unknown. The DUSS router may not route the reply to this app." to "Frame yazıldı ancak okuma penceresinde yanıt gelmedi — 4G durumu bilinmiyor. DUSS yönlendiricisi yanıtı bu uygulamaya iletmiyor olabilir.",
-        "Legacy 4G sweep: all " to "Eski 4G taraması: toplam ",
-        "Legacy 4G sweep failed while writing to " to "Eski 4G taraması yazarken başarısız oldu: ",
         "FCC apply failed — RC link unreachable. Make sure the drone is on and linked." to "FCC gönderimi başarısız — kumanda bağlantısına ulaşılamıyor. Drone açık ve bağlı olmalı.",
         "4G activation failed — at least one frame write failed on the Unix socket" to "4G gönderimi başarısız — Unix soketindeki en az bir yazma başarısız oldu",
         "LED command failed — make sure DJI Fly is running with aircraft connected" to "LED komutu başarısız — DJI Fly açık ve hava aracı bağlı olmalı",
@@ -464,14 +444,7 @@ object TextCatalog {
         sourceGithub = "DronePeak kaynak kodu",
         license = "Lisans",
         redownload = "Yeniden indir",
-        browserUnavailable = "Bu kumandada bağlantıyı açabilecek bir tarayıcı yok.",
-        fourGDiagnostics = "4G Teşhis",
-        fourGDiagnosticsHint = "Yalnızca okuma yapar: DUSS soketlerini, SELinux durumunu ve firmware bilgisini toplar. 4G göndermez.",
-        runFourGDiagnostics = "Teşhisi çalıştır",
-        copyFourGDiagnostics = "Raporu kopyala",
-        diagnosticsCopied = "Rapor panoya kopyalandı.",
-        fourGLegacy = "Eski 128-frame yöntemini dene",
-        fourGLegacyHint = "Yalnızca eski firmware'de çalıştığı bilinen yedek yöntem. Yeni firmware'de 4G'yi açmayabilir."
+        browserUnavailable = "Bu kumandada bağlantıyı açabilecek bir tarayıcı yok."
     )
 
     private val en = UiText(
@@ -629,13 +602,6 @@ object TextCatalog {
         sourceGithub = "DronePeak source code",
         license = "License",
         redownload = "Download again",
-        browserUnavailable = "No browser is available to open this link on the controller.",
-        fourGDiagnostics = "4G Diagnostics",
-        fourGDiagnosticsHint = "Read-only: collects DUSS socket, SELinux and firmware details. Does not send 4G frames.",
-        runFourGDiagnostics = "Run diagnostics",
-        copyFourGDiagnostics = "Copy report",
-        diagnosticsCopied = "Report copied to clipboard.",
-        fourGLegacy = "Try the legacy 128-frame method",
-        fourGLegacyHint = "Backup method known to work only on older firmware. It may not enable 4G on new firmware."
+        browserUnavailable = "No browser is available to open this link on the controller."
     )
 }

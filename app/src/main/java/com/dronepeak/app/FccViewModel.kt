@@ -19,12 +19,6 @@ import java.security.MessageDigest
 import java.util.Date
 import java.util.Locale
 
-/** 4G activation strategy: the targeted WLM switch or the old 128-frame sweep. */
-enum class FourGMode {
-    TARGETED,
-    LEGACY
-}
-
 /** DronePeak installer stages; independent of the upstream hardware operations. */
 enum class UpdateStage {
     NONE,
@@ -49,9 +43,6 @@ data class AppState(
     val isFccEnabled: Boolean = false,
     val is4gBusy: Boolean = false,
     val fourGMessage: String = "",
-    val fourGMode: FourGMode = FourGMode.TARGETED,
-    val fourGDiagnostics: String = "",
-    val isFourGDiagnosticsBusy: Boolean = false,
     val isBusy: Boolean = false,
     val isHardwareBusy: Boolean = false,
     val busyProgress: Float = 0f,
@@ -172,12 +163,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         val manual = prefs.getString("manual_aircraft_sn", "").orEmpty()
         val cachedSerial = prefs.getString("aircraft_serial", "").orEmpty()
         val shown = if (manual.isNotEmpty()) manual else cachedSerial
-        val fourGMode = runCatching {
-            FourGMode.valueOf(prefs.getString("fourg_mode", FourGMode.TARGETED.name)!!)
-        }.getOrDefault(FourGMode.TARGETED)
         update { copy(manualSerial = manual, aircraftSerial = shown,
-            language = AppLanguage.fromPref(prefs.getString("language", null)),
-            fourGMode = fourGMode) }
+            language = AppLanguage.fromPref(prefs.getString("language", null))) }
         restoreUpdateDiagnostics()
         restorePendingUpdate()
     }
@@ -626,145 +613,70 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             log("Hardware busy — please wait for the current operation to finish.")
             return
         }
-        update { copy(is4gBusy = true, busyProgress = 0f, fourGMessage = "", fourGMode = FourGMode.TARGETED) }
-        log("Preparing targeted 4G switch (0x51:0x1A)...")
+        update { copy(is4gBusy = true, busyProgress = 0f, fourGMessage = "") }
+        log("Sending 4G activation frames...")
 
         runOnIO {
             try {
-                val serial = getOrProbeFullSerial()
+                val serial = getOrProbeSerial()
+
+                // Guard 1: we need *some* serial to embed in the payload.
                 if (serial.isEmpty()) {
-                    val message = "4G needs the full aircraft serial (1581...). Power on and link the drone, or enter it manually in Device Info."
-                    update { copy(is4gBusy = false, fourGMessage = message) }
-                    log(message)
+                    update {
+                        copy(is4gBusy = false, fourGMessage = "4G needs the aircraft connected. Power on the drone, link it, and tap Connect first.")
+                    }
+                    log("4G activation failed — no aircraft serial detected; power on the drone and tap Connect first")
                     return@runOnIO
                 }
 
-                val probe = FourGDiagnostics.findFirstReachableChannel()
-                if (probe == null) {
-                    val message = "4G DUSS endpoint /duss/mb/0x205 is not reachable. Run 4G Diagnostics and share the report."
-                    update { copy(is4gBusy = false, fourGMessage = message) }
-                    log(message)
+                // Advisory only: pull a W[AM]xxx model code from anywhere in the
+                // serial (a full 1581… serial won't contain one). Never blocks —
+                // the dongle probe below is the real gate.
+                val modelHint = SerialResolution.modelHint(serial)
+                if (modelHint != null && modelHint !in MODELS_WITH_4G) {
+                    log("Note: model '$modelHint' isn't in the known-4G list, but a dongle check follows — trying anyway. If 4G doesn't activate, this aircraft may not accept the Cellular Dongle 2.")
+                }
+
+                // Guard 2 (authoritative): dongle pre-check. If the socket isn't
+                // connectable, no cellular module is attached — stop before
+                // writing 128 frames that cannot succeed.
+                if (!transport.is4gDonglePresent()) {
+                    update {
+                        copy(is4gBusy = false, fourGMessage = "4G dongle not detected. Connect a DJI Cellular Dongle 2 to the aircraft (Mini 4 Pro also needs its 4G mounting kit) and try again.")
+                    }
+                    log("4G activation aborted — 4G socket /duss/mb/0x205 not connectable (no dongle?)")
                     return@runOnIO
                 }
-                log("4G endpoint: ${probe.channel.name} ${probe.channel.typeLabel} ${probe.channel.namespaceLabel}")
 
                 val profile = Profiles.load4g(app, serial)
-                log("Loaded targeted 4G profile: ${profile.frames.size} frame(s) (serial: $serial)")
+                log("Loaded 4G profile: ${profile.frames.size} frames (serial: $serial, model: ${modelHint ?: "unknown"})")
 
-                val result = transport.sendFramesUnixAwaitResponse(
-                    frames = profile.frames,
-                    expectedCmdSet = 0x51,
-                    expectedCmdId = 0x1A,
-                    responseTimeoutMs = 1500,
-                    interFrameDelayMs = profile.interFrameDelay,
-                    channel = probe.channel
-                ) { progress -> update { copy(busyProgress = progress) } }
-
-                if (!result.allWritten) {
-                    val message = "4G apply failed while writing to the DUSS endpoint: ${result.error ?: "write failed"}"
-                    update { copy(is4gBusy = false, fourGMessage = message) }
-                    log(message)
-                    return@runOnIO
-                }
-
-                val reply = FourGResponseInterpreter.describe(result.responsePayload)
-                update { copy(is4gBusy = false, busyProgress = 0f, fourGMessage = reply) }
-                val hex = result.responsePayload?.joinToString(" ") { "%02x".format(it) } ?: "none"
-                log("4G response cmd=${result.responseCmdSet ?: -1}:${result.responseCmdId ?: -1} payload=$hex")
-                log(reply)
-            } catch (e: Exception) {
-                val message = "4G error: ${e.javaClass.simpleName}: ${e.message}"
-                log(message)
-                update { copy(is4gBusy = false, fourGMessage = message) }
-            } finally {
-                endHardwareOp()
-            }
-        }
-    }
-
-    /**
-     * Old 128-frame sweep, kept only as a fallback for RC Pro 2 firmware that
-     * predates the targeted 0x51:0x1A switch. Fire-and-forget: no response is
-     * read, so a write success is not proof that 4G activated.
-     */
-    fun send4gLegacyFrames() {
-        if (!ActivationManager.isActivated(app)) return
-        if (!beginHardwareOp()) {
-            log("Hardware busy — please wait for the current operation to finish.")
-            return
-        }
-        update { copy(is4gBusy = true, busyProgress = 0f, fourGMessage = "", fourGMode = FourGMode.LEGACY) }
-        log("Preparing legacy 128-frame 4G sweep...")
-
-        runOnIO {
-            try {
-                val serial = getOrProbeFullSerial()
-                if (serial.isEmpty()) {
-                    val message = "4G needs the full aircraft serial (1581...). Power on and link the drone, or enter it manually in Device Info."
-                    update { copy(is4gBusy = false, fourGMessage = message) }
-                    log(message)
-                    return@runOnIO
-                }
-
-                val probe = FourGDiagnostics.findFirstReachableChannel()
-                if (probe == null) {
-                    val message = "4G DUSS endpoint /duss/mb/0x205 is not reachable. Run 4G Diagnostics and share the report."
-                    update { copy(is4gBusy = false, fourGMessage = message) }
-                    log(message)
-                    return@runOnIO
-                }
-
-                val profile = Profiles.load4gLegacy(app, serial)
-                log("Loaded legacy 4G profile: ${profile.frames.size} frames (serial: $serial)")
-
+                // 4G uses Unix domain socket, not TCP
                 val success = transport.sendFramesUnix(
                     frames = profile.frames,
-                    interFrameDelayMs = profile.interFrameDelay,
-                    channel = probe.channel
+                    interFrameDelayMs = profile.interFrameDelay
                 ) { progress -> update { copy(busyProgress = progress) } }
 
-                val message = if (success) {
-                    "Legacy 4G sweep: all ${profile.frames.size} frames written to ${probe.channel.name}. Check 4G status on the aircraft."
+                if (success) {
+                    update {
+                        copy(
+                            is4gBusy = false,
+                            busyProgress = 0f,
+                            fourGMessage = "All activation frames written successfully — check 4G status on the aircraft."
+                        )
+                    }
+                    log("4G activation: all ${profile.frames.size} frames written successfully via Unix socket")
                 } else {
-                    "Legacy 4G sweep failed while writing to ${probe.channel.name}."
+                    update { copy(is4gBusy = false, fourGMessage = "4G apply failed — is the 4G dongle connected?") }
+                    log("4G activation failed — at least one frame write failed on the Unix socket")
                 }
-                update { copy(is4gBusy = false, busyProgress = 0f, fourGMessage = message) }
-                log(message)
             } catch (e: Exception) {
-                val message = "4G legacy error: ${e.javaClass.simpleName}: ${e.message}"
-                log(message)
-                update { copy(is4gBusy = false, fourGMessage = message) }
+                log("4G activation error: ${e.message}")
+                update { copy(is4gBusy = false, fourGMessage = "4G error: ${e.message}") }
             } finally {
                 endHardwareOp()
             }
         }
-    }
-
-    /**
-     * Read-only diagnostics. Not gated by the activation code: a beta tester
-     * must be able to produce a report before 4G can be activated.
-     */
-    fun run4gDiagnostics() {
-        if (_state.value.isFourGDiagnosticsBusy) return
-        update { copy(isFourGDiagnosticsBusy = true, fourGDiagnostics = "") }
-        log("Running 4G diagnostics...")
-
-        runOnIO {
-            try {
-                val report = FourGDiagnostics.run()
-                update { copy(isFourGDiagnosticsBusy = false, fourGDiagnostics = report.text) }
-                log("4G diagnostics complete: ${report.reachableChannels.size} reachable channel(s)")
-            } catch (e: Exception) {
-                val message = "4G diagnostics failed: ${e.javaClass.simpleName}: ${e.message}"
-                update { copy(isFourGDiagnosticsBusy = false, fourGDiagnostics = message) }
-                log(message)
-            }
-        }
-    }
-
-    fun setFourGMode(mode: FourGMode) {
-        prefs.edit().putString("fourg_mode", mode.name).apply()
-        update { copy(fourGMode = mode) }
     }
 
     // --- LED ---
@@ -1427,44 +1339,6 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             log("Aircraft serial: $serial (cached)")
         }
         return serial
-    }
-
-    /**
-     * Resolves a full 1581... aircraft serial for the targeted 4G request.
-     *
-     * The WLM resolves the payload's target SN through its own peer list, so a
-     * short WA/WM model code is not usable here. Manual entries and cached
-     * values are accepted only when they match [FourGSerial.FULL_SERIAL_PATTERN];
-     * otherwise the active query and the longer passive listen are tried.
-     */
-    private fun getOrProbeFullSerial(): String {
-        val manual = FourGSerial.normalize(prefs.getString("manual_aircraft_sn", "").orEmpty())
-        if (manual != null) {
-            update { copy(aircraftSerial = manual) }
-            return manual
-        }
-
-        val cached = FourGSerial.normalize(
-            SerialResolution.pick(
-                "",
-                _state.value.aircraftSerial,
-                prefs.getString("aircraft_serial", "").orEmpty()
-            )
-        )
-        if (cached != null) {
-            update { copy(aircraftSerial = cached) }
-            return cached
-        }
-
-        log("Reading full aircraft serial for 4G...")
-        var serial = FourGSerial.normalize(transport.probeSerialActive(800))
-        if (serial == null) serial = FourGSerial.normalize(transport.probeSerial(8000))
-        if (serial != null) {
-            update { copy(aircraftSerial = serial) }
-            prefs.edit().putString("aircraft_serial", serial).apply()
-            log("Aircraft serial: $serial (cached)")
-        }
-        return serial.orEmpty()
     }
 
     /**

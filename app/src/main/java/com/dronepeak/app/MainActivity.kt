@@ -34,7 +34,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -42,7 +41,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -129,8 +127,6 @@ internal class ControllerActions(private val delegate: FccViewModel?) {
     fun disableFcc() { delegate?.disableFcc() }
     fun probeSerial() { delegate?.probeSerial() }
     fun send4gActivationFrames() { delegate?.send4gActivationFrames() }
-    fun send4gLegacyFrames() { delegate?.send4gLegacyFrames() }
-    fun run4gDiagnostics() { delegate?.run4gDiagnostics() }
     fun setLed(on: Boolean) { delegate?.setLed(on) }
     fun toggleAutoFcc() { delegate?.toggleAutoFcc() }
     fun startKeepalive() { delegate?.startKeepalive() }
@@ -596,8 +592,6 @@ private fun Toggle(label: String, checked: Boolean, description: String, modifie
 @Composable
 private fun InfoPage(state: AppState, viewModel: ControllerActions) {
     val ui = TextCatalog.ui(state.language)
-    val clipboard = LocalClipboardManager.current
-    var copied by rememberSaveable { mutableStateOf(false) }
     ScrollPage(ui.deviceInfo, ui.infoSubtitle) {
         CardShell(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -621,34 +615,6 @@ private fun InfoPage(state: AppState, viewModel: ControllerActions) {
             }
         }
         ManualSerial(state, viewModel)
-        CardShell(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                MicroLabel(ui.fourGDiagnostics)
-                Note(ui.fourGDiagnosticsHint)
-                Action(
-                    if (state.isFourGDiagnosticsBusy) ui.working else ui.runFourGDiagnostics,
-                    Icons.Filled.BugReport, Link,
-                    !state.isFourGDiagnosticsBusy,
-                    Modifier.fillMaxWidth(), outlined = true
-                ) { viewModel.run4gDiagnostics() }
-                if (state.fourGDiagnostics.isNotEmpty()) {
-                    Action(ui.copyFourGDiagnostics, Icons.Filled.ContentCopy, Link,
-                        true, Modifier.fillMaxWidth(), outlined = true) {
-                        clipboard.setText(AnnotatedString(state.fourGDiagnostics))
-                        copied = true
-                    }
-                    if (copied) Note(ui.diagnosticsCopied)
-                    HorizontalDivider(color = Line)
-                    Text(state.fourGDiagnostics, color = Ink,
-                        fontFamily = FontFamily.Monospace, fontSize = 10.sp, lineHeight = 15.sp)
-                }
-                HorizontalDivider(color = Line)
-                Note(ui.fourGLegacyHint)
-                Action(ui.fourGLegacy, Icons.Filled.History, Warning,
-                    state.isConnected && !state.isHardwareBusy && !state.is4gBusy,
-                    Modifier.fillMaxWidth(), outlined = true) { viewModel.send4gLegacyFrames() }
-            }
-        }
         CardShell(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 MicroLabel(ui.sourceAndLicense)
