@@ -23,9 +23,9 @@ class TotpTest {
         assertFalse(Totp.verify("invalid", "287082", 59))
         assertTrue(Totp.verify(secret, "005924", 1234567890L))
     }
-    @Test fun activationSurvivesUpdates() {
+    @Test fun activationRequiresCurrentVersion() {
         assertTrue(Totp.isActivated(36, 36))
-        assertTrue(Totp.isActivated(35, 36))
+        assertFalse(Totp.isActivated(35, 36))
         assertFalse(Totp.isActivated(37, 36))
         assertFalse(Totp.isActivated(-1, 36))
         assertFalse(Totp.isActivated(0, 0))

@@ -34,12 +34,7 @@ internal object Totp {
             java.security.MessageDigest.isEqual(code(secret, epochSeconds).toByteArray(), input.toByteArray())
         }.getOrDefault(false)
 
-    /**
-     * Approval is installation-scoped: a record written by any earlier versionCode
-     * still counts after an app update. Requiring an exact match made every update
-     * drop the keepalive until the user re-entered a code (FCC silently stopped
-     * being maintained on the aircraft).
-     */
+    /** Activation is scoped to the installed versionCode so every app update requires re-entering a code. */
     fun isActivated(savedVersion: Int, currentVersion: Int): Boolean =
-        currentVersion > 0 && savedVersion > 0 && savedVersion <= currentVersion
+        currentVersion > 0 && savedVersion == currentVersion
 }
