@@ -25,8 +25,8 @@ android {
         applicationId = "com.dronepeak.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 39
-        versionName = "1.5.5-dp.10"
+        versionCode = 42
+        versionName = "1.5.5-dp.13"
         val dronePeakRepo = providers.gradleProperty("dronePeakRepo")
             .orElse(providers.environmentVariable("DRONEPEAK_REPO"))
             .orElse("emrkavak/DronePeak-FCC")

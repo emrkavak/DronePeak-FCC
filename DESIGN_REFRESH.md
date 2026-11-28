@@ -19,7 +19,11 @@ profili geri alınmıştır. Seri numarası ve 4G işlemleri de upstream yöntem
 
 ## Görsel davranış
 
-Grafit zemin, düz paneller, 1dp kenarlık, 12dp köşe ve anlam taşıyan durum renkleri kullanılır.
+Koyu mavi-siyah zemin ve tonal yüzey kademeleri (Night → Surface → Raised), 1dp kenarlık, panellerde 16dp ve
+kontrollerde 12dp köşe kullanılır. Renk yalnızca anlam taşır: yeşil FCC, mavi bağlantı, kehribar güncelleme, kırmızı
+hata/geri alma. Bölge göstergesi büyük monospace, bağlantı durumu nokta+metin hapı, seçili sekme vurgu çubuklu,
+ikincil araçlar kenarlıksız tonal düğmedir. Tüm renkler `DesignTokens.kt` içindedir. Düzen eşikleri ve dokunma
+alanı kuralları değişmedi.
 Drone renderı dekoratiftir; bağlı model veya canlı telemetri iddiası taşımaz.
 
 Yerleşim Android’in kullanılabilir dp ölçülerine göre seçilir. 600dp’den geniş kök pencerede menü rail’e döner;

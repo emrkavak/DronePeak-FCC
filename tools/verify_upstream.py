@@ -127,6 +127,11 @@ for declaration in re.findall(r'^    val \w+: [^\n]+', expected[expected.index('
     field = re.search(r'val (\w+):', declaration).group(1)
     check(f"AppState.{field}", declaration,
           re.search(r'^    val ' + field + r': [^\n]+', actual, re.M).group())
+# Accepted DronePeak adapter: skip the redundant second LED burst after a successful first one.
+actual = actual.replace("                    // DronePeak: the second burst is redundancy. Once the first one\n"
+                        "                    // was written, stop, so the LED command overlaps fewer keepalive\n"
+                        "                    // ticks (service-mode toggles) and holds port 40007 for ~1s, not ~2s.\n"
+                        "                    if (success) break\n", "")
 # Equivalent pure helper extractions are covered separately by JVM tests.
 actual = actual.replace("SerialResolution.modelHint(serial)",
                         'Regex("[wW][aAmM][0-9]{3}").find(serial)?.value?.lowercase()')

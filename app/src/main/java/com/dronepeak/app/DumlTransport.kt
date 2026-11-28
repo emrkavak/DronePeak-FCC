@@ -32,57 +32,6 @@ data class DumlFrame(
     val payload: ByteArray
 )
 
-/** Abstract-namespace name used by the controller's DUSS router for 4G. */
-const val FOUR_G_SOCKET = "/duss/mb/0x205"
-
-/**
- * One way of reaching the 4G/DUSS endpoint.
- *
- * The shipped firmware exposes an abstract DGRAM socket, but a firmware
- * update may change the name, the socket type, or move it to the filesystem
- * namespace. Keeping the tuple explicit lets the diagnostics and the send
- * path try each combination without hard-coding a single assumption.
- */
-data class FourGChannel(
-    val name: String,
-    val socketType: Int = LocalSocket.SOCKET_DGRAM,
-    val namespace: LocalSocketAddress.Namespace = LocalSocketAddress.Namespace.ABSTRACT
-) {
-    val typeLabel: String
-        get() = when (socketType) {
-            LocalSocket.SOCKET_DGRAM -> "DGRAM"
-            LocalSocket.SOCKET_STREAM -> "STREAM"
-            LocalSocket.SOCKET_SEQPACKET -> "SEQPACKET"
-            else -> "TYPE($socketType)"
-        }
-
-    val namespaceLabel: String
-        get() = when (namespace) {
-            LocalSocketAddress.Namespace.ABSTRACT -> "ABSTRACT"
-            else -> "FILESYSTEM"
-        }
-
-    companion object {
-        val DEFAULT = FourGChannel(FOUR_G_SOCKET)
-    }
-}
-
-/**
- * Result of writing a 4G burst and waiting briefly for a DUML reply.
- *
- * The DUSS endpoint is fire-and-forget in the shipped firmware, so a null
- * response is not a failure — it means the router did not send anything back
- * within the window. Only a matching [responseCmdSet]/[responseCmdId] pair is
- * treated as an answer.
- */
-data class UnixSendResult(
-    val allWritten: Boolean,
-    val responseCmdSet: Int? = null,
-    val responseCmdId: Int? = null,
-    val responsePayload: ByteArray? = null,
-    val error: String? = null
-)
-
 /**
  * Builds wire-format DUML frames from structured input.
  *
@@ -642,19 +591,20 @@ class DumlTransport {
     }
 
     /**
-     * Fast pre-check for the 4G/DUSS endpoint without sending any frames.
+     * Fast pre-check for the 4G dongle presence without sending 128 frames.
      *
-     * A successful connect only proves the router exposes the name; it does
-     * not prove the dongle, eSIM, or aircraft compatibility. It is still the
-     * right gate: if the endpoint cannot be opened, no frame can be written.
+     * Tries to open the abstract-namespace Unix domain socket the 4G module
+     * listens on. If connect() throws immediately (ENOENT/ENOCONN), the dongle
+     * is not attached and 4G activation cannot succeed. This avoids the
+     * 128-frame × 10ms failure loop and gives the user a clear, instant message.
      *
-     * @return true if the endpoint is connectable, false otherwise
+     * @return true if the 4G socket is connectable, false if no 4G dongle
      */
-    fun is4gEndpointReachable(channel: FourGChannel = FourGChannel.DEFAULT): Boolean {
+    fun is4gDonglePresent(): Boolean {
         var socket: LocalSocket? = null
         return try {
-            socket = LocalSocket(channel.socketType)
-            socket.connect(LocalSocketAddress(channel.name, channel.namespace))
+            socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
+            socket.connect(LocalSocketAddress(UNIX_SOCKET_4G, LocalSocketAddress.Namespace.ABSTRACT))
             true
         } catch (_: IOException) {
             false
@@ -662,9 +612,6 @@ class DumlTransport {
             try { socket?.close() } catch (_: IOException) {}
         }
     }
-
-    /** Backwards-compatible alias for older call sites. */
-    fun is4gDonglePresent(): Boolean = is4gEndpointReachable()
 
     // --- Internal helpers ---
 
@@ -697,11 +644,11 @@ class DumlTransport {
      * Used for 4G activation. Fire-and-forget: write, flush, close.
      * No ACK read — the 4G module doesn't respond on this socket.
      */
-    private fun sendOneFrameUnix(frame: ByteArray, channel: FourGChannel): Boolean {
+    private fun sendOneFrameUnix(frame: ByteArray): Boolean {
         var socket: LocalSocket? = null
         try {
-            socket = LocalSocket(channel.socketType)
-            socket.connect(LocalSocketAddress(channel.name, channel.namespace))
+            socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
+            socket.connect(LocalSocketAddress(UNIX_SOCKET_4G, LocalSocketAddress.Namespace.ABSTRACT))
 
             socket.getOutputStream().apply { write(frame); flush() }
             return true
@@ -710,13 +657,16 @@ class DumlTransport {
     }
 
     /**
-     * Sends a list of frames via a Unix domain socket. Fire-and-forget: no ACK
-     * read, just write and flush per frame. Used by the legacy 128-frame sweep.
+     * Sends a list of frames via Unix domain socket for 4G activation.
+     * Fire-and-forget: no ACK read, just write and flush per frame.
      *
-     * Opens ONE socket for the entire burst and reuses it for every frame,
-     * matching the reference app's persistent relay-session architecture.
-     * If the socket cannot be opened, returns false immediately — callers
-     * should pre-check with [is4gEndpointReachable] for a better message.
+     * Opens ONE abstract-namespace socket for the entire 128-frame burst and
+     * reuses it for every frame, matching the reference app's persistent
+     * relay-session architecture. This avoids 127 redundant socket connect/
+     * close syscalls (one per frame) and is the 1:1 match with the native
+     * relay send path. If the socket cannot be opened (no 4G dongle), returns
+     * false immediately — callers should pre-check with [is4gDonglePresent]
+     * for a better user message.
      *
      * Attempts every frame regardless of per-frame write failures, but only
      * returns true if every single write succeeded.
@@ -724,7 +674,6 @@ class DumlTransport {
     fun sendFramesUnix(
         frames: List<ByteArray>,
         interFrameDelayMs: Long = 10,
-        channel: FourGChannel = FourGChannel.DEFAULT,
         onProgress: (Float) -> Unit = {}
     ): Boolean {
         if (frames.isEmpty()) return false
@@ -735,8 +684,8 @@ class DumlTransport {
         var sent = 0
 
         try {
-            socket = LocalSocket(channel.socketType)
-            socket.connect(LocalSocketAddress(channel.name, channel.namespace))
+            socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
+            socket.connect(LocalSocketAddress(UNIX_SOCKET_4G, LocalSocketAddress.Namespace.ABSTRACT))
             val out = socket.getOutputStream()
 
             for (frame in frames) {
@@ -749,118 +698,14 @@ class DumlTransport {
                 onProgress(sent.toFloat() / total)
                 if (interFrameDelayMs > 0) Thread.sleep(interFrameDelayMs)
             }
-        } catch (e: IOException) {
-            // Socket could not be opened (no endpoint) — every frame failed.
+        } catch (_: IOException) {
+            // Socket could not be opened (no 4G dongle) — every frame failed.
             onProgress(1f)
             return false
         } finally {
             try { socket?.close() } catch (_: IOException) {}
         }
         return allSuccess
-    }
-
-    /**
-     * Targeted 4G send: writes the frame(s), then reads the same socket for
-     * a matching DUML reply. The controller answers the targeted 0x51:0x1A
-     * request with a small payload; a timeout is reported as "no response",
-     * never as a successful activation.
-     *
-     * Kept separate from [sendFramesUnix] because the legacy sweep is
-     * fire-and-forget and must not wait for a reply it will never get.
-     */
-    fun sendFramesUnixAwaitResponse(
-        frames: List<ByteArray>,
-        expectedCmdSet: Int,
-        expectedCmdId: Int,
-        responseTimeoutMs: Int = 1500,
-        interFrameDelayMs: Long = 10,
-        channel: FourGChannel = FourGChannel.DEFAULT,
-        onProgress: (Float) -> Unit = {}
-    ): UnixSendResult {
-        if (frames.isEmpty()) {
-            return UnixSendResult(false, error = "empty frame list")
-        }
-
-        var socket: LocalSocket? = null
-        var allSuccess = true
-        val total = frames.size
-        var sent = 0
-
-        try {
-            socket = LocalSocket(channel.socketType)
-            socket.connect(LocalSocketAddress(channel.name, channel.namespace))
-            socket.soTimeout = 100
-            val out = socket.getOutputStream()
-
-            for (frame in frames) {
-                try {
-                    out.apply { write(frame); flush() }
-                } catch (_: IOException) {
-                    allSuccess = false
-                }
-                sent++
-                onProgress(sent.toFloat() / total)
-                if (interFrameDelayMs > 0) Thread.sleep(interFrameDelayMs)
-            }
-        } catch (e: IOException) {
-            onProgress(1f)
-            return UnixSendResult(
-                allWritten = false,
-                error = "connect/write: ${e.javaClass.simpleName}: ${e.message}"
-            )
-        }
-
-        try {
-            val input = socket!!.getInputStream()
-            val acc = ByteArrayOutputStream()
-            val buf = ByteArray(4096)
-            val deadline = System.currentTimeMillis() + responseTimeoutMs
-            while (System.currentTimeMillis() < deadline && acc.size() < PARTIAL_TAIL_LIMIT) {
-                val n = try {
-                    input.read(buf)
-                } catch (_: IOException) {
-                    0 // read timeout — keep waiting until the deadline
-                }
-                if (n > 0) {
-                    acc.write(buf, 0, n)
-                    findResponse(acc.toByteArray(), expectedCmdSet, expectedCmdId)?.let { found ->
-                        return found.copy(allWritten = allSuccess)
-                    }
-                } else if (n < 0) {
-                    break
-                }
-            }
-        } catch (_: IOException) {
-            // No readable reply on this socket — status unknown.
-        } finally {
-            try { socket?.close() } catch (_: IOException) {}
-        }
-
-        return UnixSendResult(allWritten = allSuccess)
-    }
-
-    /** Scans accumulated bytes for a valid DUML response with the expected set/id. */
-    private fun findResponse(data: ByteArray, expectedCmdSet: Int, expectedCmdId: Int): UnixSendResult? {
-        var i = 0
-        while (i + 13 <= data.size) {
-            if (data[i] != 0x55.toByte()) { i++; continue }
-            val len = (data[i + 1].toInt() and 0xFF) or ((data[i + 2].toInt() and 0x03) shl 8)
-            if (len < 13 || i + len > data.size) { i++; continue }
-            if (DumlBuilder.crc8(data, i, 3) != (data[i + 3].toInt() and 0xFF)) { i++; continue }
-            val expectedCrc = DumlBuilder.crc16(data, i, len - 2)
-            val actualCrc = (data[i + len - 2].toInt() and 0xFF) or
-                ((data[i + len - 1].toInt() and 0xFF) shl 8)
-            if (expectedCrc != actualCrc) { i++; continue }
-
-            val cmdSet = data[i + 9].toInt() and 0xFF
-            val cmdId = data[i + 10].toInt() and 0xFF
-            if (cmdSet == expectedCmdSet && cmdId == expectedCmdId) {
-                val payload = if (len > 13) data.copyOfRange(i + 11, i + len - 2) else ByteArray(0)
-                return UnixSendResult(true, cmdSet, cmdId, payload)
-            }
-            i += len
-        }
-        return null
     }
 
     private fun readBytes(input: java.io.InputStream, count: Int): ByteArray? {
@@ -882,9 +727,8 @@ class DumlTransport {
         const val PORT_ALT_2 = 8902
         const val PORT_ALT_3 = 8903
         const val PORT_ALT_4 = 8904
-
-        /** Upper bound for bytes accumulated while waiting for a 4G reply. */
-        private const val PARTIAL_TAIL_LIMIT = 8192
+        // 4G frames go via Unix domain socket, not TCP
+        private const val UNIX_SOCKET_4G = "/duss/mb/0x205"
 
         /** TCP connect timeout for all socket opens to the DUML proxy. */
         private const val CONNECT_TIMEOUT_MS = 2000
