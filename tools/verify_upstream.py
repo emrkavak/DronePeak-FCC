@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-COMMIT = "597157bd52120dfeb9677f79a8ad46b6027ce8dc"
+COMMIT = "c1fe668b92f80d853d5f32e047296e1691590237"
 APP = ROOT / "app/src/main/java/com/dronepeak/app"
 failures = []
 
