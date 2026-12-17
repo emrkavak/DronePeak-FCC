@@ -3,30 +3,40 @@ package com.dronepeak.app
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 /**
- * Foreground service that keeps FCC mode active by re-applying the FCC
- * profile every [INTERVAL_MS] milliseconds. Runs independently of the
- * Activity lifecycle so it continues working when the user switches to DJI Fly.
+ * Foreground service that keeps the FCC region in place while DJI Fly runs.
  *
- * The keepalive profile is loaded once at service creation and cached —
- * re-parsing the JSON asset and rebuilding frames with CRC on every 2-second
- * tick was wasteful CPU on the controller.
+ * Every [TICK_MS] (2 s, the v1.5.x interval) it re-sends the radio hold
+ * profile (fcc_keepalive.json: service mode, RADIO set FCC 06:72, RADIO
+ * commit, service mode exit). The hold profile contains only radio-region
+ * frames — no RC stick values and no flight-controller writes — so re-sending
+ * it does not move the sticks or change flight parameters. It is sent
+ * unconditionally, exactly like v1.5.x: DJI Fly resets the region without
+ * telling the app, so skipping a tick to save traffic is what lets CE come
+ * back.
  *
- * The persistent keepalive flag (stored in SharedPreferences) is read at start
- * so a sticky restart after a system kill respects the user's last intent.
+ * The loop skips a tick when the DUML proxy cannot be reached at all, so a
+ * dead link does not turn into a stream of failed socket connects. It holds
+ * the shared [HardwareLock] silently: background ticks never disable the UI.
+ *
+ * The persistent flag is read on a sticky restart, so a system kill cannot
+ * revive a keepalive the user turned off.
  */
 class FccKeepaliveService : Service() {
 
@@ -34,55 +44,61 @@ class FccKeepaliveService : Service() {
         const val CHANNEL_ID = "fcc_keepalive"
         const val NOTIFICATION_ID = 9012
         const val ACTION_START = "com.dronepeak.app.START_KEEPALIVE"
-        const val ACTION_STOP = "com.dronepeak.app.STOP_KEEPALIVE"
-        private const val INTERVAL_MS = 2000L
-        private const val PREFS_NAME = "dronepeak"
-        private const val PREF_KEEPALIVE = "keepalive_running"
 
+        /** Hold-frame interval. 2 s, the v1.5.x cadence users confirmed. */
+        const val TICK_MS = 2_000L
+        private const val PREFS_NAME = "freefcc"
+        private const val PREF_KEEPALIVE = "keepalive_running"
+        private const val WAKE_TAG = "FreeFCC:keepalive"
+        private const val WAKE_LOCK_TIMEOUT_MS = 60 * 1000L
         fun start(context: Context) {
-            if (!ActivationManager.isActivated(context)) return
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit().putBoolean(PREF_KEEPALIVE, true).apply()
-            val intent = Intent(context, FccKeepaliveService::class.java).apply {
-                action = ACTION_START
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            setFlag(context, true)
+            val intent = Intent(context, FccKeepaliveService::class.java).apply { action = ACTION_START }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (_: Exception) {
+                setFlag(context, false)
             }
         }
 
         fun stop(context: Context) {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit().putBoolean(PREF_KEEPALIVE, false).apply()
-            val intent = Intent(context, FccKeepaliveService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            setFlag(context, false)
+            // stopService, not startForegroundService(ACTION_STOP): the latter
+            // obliges the service to call startForeground() within seconds,
+            // which the stop path never does, and Android 8+ then kills the
+            // app with ForegroundServiceDidNotStartInTimeException.
+            runCatching { context.stopService(Intent(context, FccKeepaliveService::class.java)) }
         }
 
         /** Returns whether the service should be running, based on the persistent flag. */
         fun isRunningFlagSet(context: Context): Boolean =
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getBoolean(PREF_KEEPALIVE, false)
+
+        private fun setFlag(context: Context, running: Boolean) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putBoolean(PREF_KEEPALIVE, running).apply()
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var keepaliveJob: Job? = null
     private val transport = DumlTransport()
+    private var wakeLock: PowerManager.WakeLock? = null
 
-    /** Cached at onCreate — loading JSON + building frames on every 2s tick is wasteful. */
+    /** Cached at onCreate — loading JSON + building frames on every tick is wasteful. */
     private var cachedFrames: List<ByteArray>? = null
-    private var cachedInterFrameDelay: Long = 100
+    private var cachedInterFrameDelay: Long = 30
     private var cachedReadWindowMs: Int = 80
     private var cachedPort: Int = DumlTransport.PORT
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        // Load the keepalive profile once and cache the built frames.
-        // If the asset is missing/corrupt the cache stays null and the loop no-ops.
         runCatching {
             val profile = Profiles.load(this, "fcc_keepalive.json")
             cachedFrames = profile.frames
@@ -93,38 +109,38 @@ class FccKeepaliveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                keepaliveJob?.cancel()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            else -> {
-                if (!ActivationManager.isActivated(this)) {
-                    keepaliveJob?.cancel()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                    return START_NOT_STICKY
-                }
-                // ACTION_START or a null-intent sticky restart.
-                // Respect the persistent flag so a system-kill-and-restart
-                // doesn't silently re-enable keepalive after the user stopped it.
-                if (intent?.action == null && !isRunningFlagSet(this)) {
-                    stopSelf()
-                    return START_NOT_STICKY
-                }
-                // If the profile failed to load, don't become a silent
-                // foreground no-op — stop immediately.
-                if (cachedFrames == null) {
-                    stopSelf()
-                    return START_NOT_STICKY
-                }
-                startForeground(NOTIFICATION_ID, createNotification())
-                startKeepaliveLoop()
-            }
+        // Enter the foreground first, unconditionally: a service started with
+        // startForegroundService() that stops without ever calling
+        // startForeground() crashes the app on Android 8+.
+        try {
+            startForeground(NOTIFICATION_ID, createNotification())
+        } catch (_: Exception) {
+            setFlag(this, false)
+            stopSelf()
+            return START_NOT_STICKY
         }
+        // A sticky restart (null intent) must respect the user's last choice.
+        if ((intent?.action == null && !isRunningFlagSet(this)) || cachedFrames == null) {
+            // A missing/corrupt hold profile means the service can never do its
+            // job. Clear the persistent flag so the UI and BootReceiver stop
+            // believing it is running (otherwise every boot resurrects it).
+            setFlag(this, false)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        acquireWakeLock()
+        startKeepaliveLoop()
         return START_STICKY
+    }
+
+    private fun acquireWakeLock() {
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        val lock = wakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_TAG).apply {
+            setReferenceCounted(false)
+        }.also { wakeLock = it }
+        // Not reference-counted, so re-acquiring just pushes the timeout out.
+        runCatching { lock.acquire(WAKE_LOCK_TIMEOUT_MS) }
     }
 
     private fun startKeepaliveLoop() {
@@ -132,49 +148,40 @@ class FccKeepaliveService : Service() {
         keepaliveJob = scope.launch {
             val frames = cachedFrames ?: return@launch
             while (true) {
-                // Delay at the loop start, not the end, so the interval is
-                // INTERVAL_MS regardless of how long the send takes. The first
-                // tick fires after INTERVAL_MS (not immediately).
-                delay(INTERVAL_MS)
-                // Retry acquiring the lock with a short backoff instead of
-                // silently skipping the tick. This prevents a gap where DJI
-                // Fly can reset the radio to CE while another operation
-                // (LED, device info, manual FCC apply) holds the lock for
-                // ~1-2s. With the retry, FCC is re-applied within ~200ms
-                // of the lock being released, instead of up to INTERVAL_MS
-                // later.
-                if (!ActivationManager.isActivated(this@FccKeepaliveService)) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                    return@launch
+                delay(TICK_MS)
+                // Renew the wake lock every tick: it is acquired with a timeout
+                // so a crashed service cannot hold it forever, which also means
+                // a single acquire would silently expire mid-flight.
+                acquireWakeLock()
+                // Skip when nothing is listening: a link that is down produces
+                // no useful writes, only failed connects.
+                if (!transport.isReachable(transport.getDetectedPort().takeIf { it > 0 } ?: DumlTransport.PORT)) {
+                    if (!transport.connect()) continue
                 }
-                var sent = false
-                for (retry in 0 until 10) {
-                    if (HardwareLock.tryBegin()) {
-                        try {
-                            transport.sendFrames(
-                                frames = frames,
-                                rounds = 1,
-                                interFrameDelayMs = cachedInterFrameDelay,
-                                readWindowMs = cachedReadWindowMs,
-                                port = cachedPort
-                            )
-                            sent = true
-                        } catch (e: kotlinx.coroutines.CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                        } finally {
-                            HardwareLock.end()
-                        }
-                        break
-                    }
-                    // Lock held by another op — wait 200ms and retry.
-                    // 10 retries × 200ms = 2s max wait, covering any
-                    // reasonable hardware operation.
-                    delay(200)
+                // Unconditional re-send, as v1.5.x did. The radio's readback is
+                // not a reliable gate: DJI Fly can reset the region between
+                // reads, and many controllers never answer the query at all.
+                val lockToken = HardwareLock.tryBeginWithinToken(1_000, silent = true) ?: continue
+                try {
+                    // Stopped while waiting for the lock (e.g. Restore CE)? Then
+                    // do not write FCC frames after the user asked for CE.
+                    ensureActive()
+                    if (!isRunningFlagSet(this@FccKeepaliveService)) continue
+                    transport.sendFrames(
+                        frames = frames,
+                        rounds = 1,
+                        interFrameDelayMs = cachedInterFrameDelay,
+                        readWindowMs = cachedReadWindowMs,
+                        port = cachedPort
+                    )
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // A failed tick is retried on the next one; logging every
+                    // tick would flood the activity log instead of helping.
+                } finally {
+                    HardwareLock.end(lockToken)
                 }
-                // If we never got the lock (another op held it for >2s),
-                // the next loop iteration will try again after INTERVAL_MS.
             }
         }
     }
@@ -183,36 +190,32 @@ class FccKeepaliveService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "FCC Keepalive",
+                "FCC keepalive",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Keeps FCC mode active in the background"
+                description = "Keeps the FCC region applied in the background"
             }
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
         }
     }
 
     private fun createNotification(): Notification {
-        val language = AppLanguage.fromPref(
-            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString("language", null)
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this, 0, openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
+            @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
-        // Tapping the notification opens the app
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
-        }
-        val pendingIntent = android.app.PendingIntent.getActivity(
-            this, 0, openIntent,
-            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
-        )
         return builder
-            .setContentTitle("DronePeak-FCC")
-            .setContentText(if (language == AppLanguage.TR) "FCC modu korunuyor..." else "Maintaining FCC mode...")
+            .setContentTitle("FreeFCC")
+            .setContentText("Keeping the FCC region applied")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true)
             .setContentIntent(pendingIntent)
@@ -222,6 +225,11 @@ class FccKeepaliveService : Service() {
     override fun onDestroy() {
         keepaliveJob?.cancel()
         scope.cancel()
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
         super.onDestroy()
     }
 

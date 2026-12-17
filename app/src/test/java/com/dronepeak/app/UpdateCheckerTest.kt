@@ -1,64 +1,155 @@
 package com.dronepeak.app
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * Covers the pure integrity gates used by [UpdateChecker.downloadApk]:
+ * the ZIP-signature check and the byte-count check, plus
+ * [UpdateInfo.isNewerThan]. The network download itself is not tested.
+ */
 class UpdateCheckerTest {
-    private fun release(version: String) = UpdateInfo(
+
+    private fun apkHeader(): ByteArray = byteArrayOf(0x50, 0x4B, 0x03, 0x04)
+
+    private fun info(version: String) = UpdateInfo(
         version = version,
         title = "v$version",
         changelog = "",
-        downloadUrl = "https://example.invalid/DronePeak-v$version.apk",
-        apkSize = 1L,
+        downloadUrl = "https://example.com/freefcc.apk",
+        apkSize = 0L,
         publishedAt = "",
-        sha256 = null
+        sha256 = null,
     )
 
+    // ---- hasApkZipSignature ----
+
     @Test
-    fun `upstream 1_5_5 is newer than the last dp release`() {
-        assertTrue(release("1.5.5").isNewerThan("1.5.3-dp.6"))
+    fun zipSignature_acceptsPk0304() {
+        assertTrue(hasApkZipSignature(apkHeader()))
     }
 
     @Test
-    fun `same release is not offered again`() {
-        assertFalse(release("1.5.5").isNewerThan("1.5.5"))
+    fun zipSignature_acceptsSignatureWithTrailingBytes() {
+        assertTrue(hasApkZipSignature(apkHeader() + byteArrayOf(1, 2, 3)))
     }
 
     @Test
-    fun `older release is never offered`() {
-        assertFalse(release("1.5.4").isNewerThan("1.5.5"))
+    fun zipSignature_rejectsHtmlErrorPage() {
+        assertFalse(hasApkZipSignature("<htm".toByteArray()))
     }
 
-    /**
-     * Published as v1.5.5-dp.4. Every DronePeak build shipped before it must
-     * be offered the upgrade, otherwise the in-app updater silently does
-     * nothing for those users.
-     *
-     * Version strings compare as digit groups, so the "-dp.4" suffix is what
-     * makes this build rank above a plain "1.5.5": it appends a fourth group.
-     */
     @Test
-    fun `1_5_5_dp_4 is offered to every previously published DronePeak build`() {
-        val published = release("1.5.5-dp.4")
-        listOf("1.5.3-dp.2", "1.5.3-dp.6", "1.5.4", "1.5.5").forEach { installed ->
-            assertTrue("$installed should be offered 1.5.5-dp.4", published.isNewerThan(installed))
-        }
+    fun zipSignature_rejectsEmptyAndShortHeaders() {
+        assertFalse(hasApkZipSignature(ByteArray(0)))
+        assertFalse(hasApkZipSignature(byteArrayOf(0x50)))
+        assertFalse(hasApkZipSignature(byteArrayOf(0x50, 0x4B, 0x03)))
     }
 
-    /** The suffix is what separates two DronePeak builds of the same upstream. */
     @Test
-    fun `a later dp suffix outranks an earlier one of the same base`() {
-        assertTrue(release("1.5.5-dp.4").isNewerThan("1.5.5-dp.3"))
-        assertFalse(release("1.5.5-dp.4").isNewerThan("1.5.5-dp.4"))
-    }
-    @Test
-    fun `design release upgrades existing controller installations`() {
-        val published = release("1.5.5-dp.5")
-        listOf("1.5.3-dp.2", "1.5.3-dp.6", "1.5.4", "1.5.5", "1.5.5-dp.4").forEach { installed ->
-            assertTrue("$installed should be offered 1.5.5-dp.5", published.isNewerThan(installed))
-        }
-        assertFalse(published.isNewerThan("1.5.5-dp.5"))
+    fun zipSignature_rejectsWrongLastByte() {
+        assertFalse(hasApkZipSignature(byteArrayOf(0x50, 0x4B, 0x03, 0x05)))
     }
 
+    // ---- sizesAcceptable ----
+
+    @Test
+    fun sizes_exactMatchWithSha256_accepted() {
+        assertTrue(sizesAcceptable(100, contentLength = 100, apkSize = 100, hasSha256 = true))
+    }
+
+    @Test
+    fun sizes_unknownContentLengthAndApkSize_withSha256_accepted() {
+        // No known size to disagree with; the digest check covers integrity.
+        assertTrue(sizesAcceptable(100, contentLength = -1, apkSize = 0, hasSha256 = true))
+    }
+
+    @Test
+    fun sizes_downloadedLessThanContentLength_refused() {
+        assertFalse(sizesAcceptable(90, contentLength = 100, apkSize = 100, hasSha256 = true))
+    }
+
+    @Test
+    fun sizes_downloadedLessThanApkSize_refused() {
+        assertFalse(sizesAcceptable(90, contentLength = -1, apkSize = 100, hasSha256 = true))
+    }
+
+    @Test
+    fun sizes_downloadedMoreThanExpected_refused() {
+        assertFalse(sizesAcceptable(110, contentLength = 100, apkSize = 0, hasSha256 = true))
+    }
+
+    @Test
+    fun sizes_contentLengthDisagreesWithApkSize_refused() {
+        // Each known size must equal the byte count, so disagreeing
+        // claims can never both pass.
+        assertFalse(sizesAcceptable(100, contentLength = 100, apkSize = 101, hasSha256 = true))
+    }
+
+    @Test
+    fun sizes_noSha256_matchingApkSize_accepted() {
+        assertTrue(sizesAcceptable(100, contentLength = -1, apkSize = 100, hasSha256 = false))
+        assertTrue(sizesAcceptable(100, contentLength = 100, apkSize = 100, hasSha256 = false))
+    }
+
+    @Test
+    fun sizes_noSha256_matchingContentLengthOnly_refused() {
+        // Content-Length is the same server's claim about the same
+        // response; without a digest it is not an independent cross-check.
+        assertFalse(sizesAcceptable(100, contentLength = 100, apkSize = 0, hasSha256 = false))
+    }
+
+    @Test
+    fun sizes_noSha256_noKnownSize_refused() {
+        assertFalse(sizesAcceptable(100, contentLength = -1, apkSize = 0, hasSha256 = false))
+    }
+
+    @Test
+    fun sizes_noSha256_truncatedDownload_refused() {
+        assertFalse(sizesAcceptable(90, contentLength = -1, apkSize = 100, hasSha256 = false))
+    }
+
+    // ---- isNewerThan ----
+
+    @Test
+    fun isNewerThan_higherVersion_true() {
+        assertTrue(info("1.6.0").isNewerThan("1.5.0"))
+        assertTrue(info("2.0").isNewerThan("1.9.9"))
+    }
+
+    @Test
+    fun isNewerThan_equalOrLower_false() {
+        assertFalse(info("1.6.0").isNewerThan("1.6.0"))
+        assertFalse(info("1.5.0").isNewerThan("1.6.0"))
+    }
+
+    @Test
+    fun isNewerThan_missingComponentsCountAsZero() {
+        assertTrue(info("1.6").isNewerThan("1.5.9"))
+        assertTrue(info("1.6.1").isNewerThan("1.6"))
+        assertFalse(info("1.6").isNewerThan("1.6.0"))
+    }
+
+    @Test
+    fun isNewerThan_leadingVIgnored() {
+        assertTrue(info("1.6.0").isNewerThan("v1.5.0"))
+        assertFalse(info("v1.5.0").isNewerThan("1.5.0"))
+    }
+
+    @Test
+    fun isNewerThan_numericNotLexical() {
+        assertTrue(info("1.10").isNewerThan("1.9"))
+        assertFalse(info("1.9").isNewerThan("1.10"))
+    }
+
+    @Test
+    fun isNewerThan_upperCaseVAndSuffixes() {
+        assertTrue(info("V1.6.2").isNewerThan("1.6.1"))
+        assertFalse(info("V1.6.1").isNewerThan("1.6.1"))
+        // A suffix must not drop the segment: 1.7.0-rc1 is 1.7.0, not 1.7.
+        assertEquals(listOf(1, 7, 0), UpdateInfo.parseVersion("1.7.0-rc1"))
+        assertTrue(info("1.6.10").isNewerThan("1.6.9"))
+    }
 }

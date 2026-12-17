@@ -1,7 +1,5 @@
 package com.dronepeak.app
 
-import android.net.LocalSocket
-import android.net.LocalSocketAddress
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -196,14 +194,100 @@ class DumlBuilder {
             if (payloadLength <= 0) return ByteArray(0)
             return response.copyOfRange(11, 11 + payloadLength)
         }
+
+        /**
+         * Scans [data] (everything the proxy returned after a write, which may
+         * include unrelated telemetry broadcast on the same socket) for the
+         * response that answers [request], and returns its payload.
+         *
+         * Every 0x55 byte is tried as a frame start; a candidate is accepted
+         * only if [validateResponse] passes (CRCs, sequence, routing, cmd).
+         *
+         * @return the matching response payload, or null if none was found
+         */
+        fun findResponse(request: ByteArray, data: ByteArray): ByteArray? {
+            var i = 0
+            while (i + 13 <= data.size) {
+                if (data[i] == 0x55.toByte()) {
+                    val len = (data[i + 1].toInt() and 0xFF) or ((data[i + 2].toInt() and 0x03) shl 8)
+                    if (len >= 13 && i + len <= data.size) {
+                        val payload = validateResponse(request, data.copyOfRange(i, i + len))
+                        if (payload != null) return payload
+                    }
+                }
+                i++
+            }
+            return null
+        }
+
+        /**
+         * Classifies what came back for one written frame.
+         *
+         * DJI responses carry a result code in the first payload byte
+         * (0x00 = success, anything else = rejected/failed). An empty-payload
+         * response counts as OK with no code.
+         */
+        fun classifyAck(request: ByteArray, written: Boolean, data: ByteArray): AckResult {
+            if (!written) return AckResult(AckStatus.WRITE_FAILED, null, ByteArray(0))
+            if (data.isEmpty()) return AckResult(AckStatus.NO_REPLY, null, ByteArray(0))
+            val payload = findResponse(request, data)
+                ?: return AckResult(AckStatus.UNMATCHED, null, data.copyOf(minOf(data.size, 64)))
+            if (payload.isEmpty()) return AckResult(AckStatus.ACK_OK, null, payload)
+            val ret = payload[0].toInt() and 0xFF
+            return AckResult(if (ret == 0) AckStatus.ACK_OK else AckStatus.ACK_ERROR, ret, payload)
+        }
     }
+}
+
+/** What the proxy returned for one written frame. */
+enum class AckStatus {
+    /** Matching response with result code 0x00 (or no payload). */
+    ACK_OK,
+    /** Matching response with a non-zero result code — the target rejected the command. */
+    ACK_ERROR,
+    /** Bytes came back but none of them is a valid response to this frame. */
+    UNMATCHED,
+    /** Nothing came back within the read window. */
+    NO_REPLY,
+    /** The TCP connect/write itself failed. */
+    WRITE_FAILED
+}
+
+/**
+ * @property retCode  result code (first response payload byte), null if not applicable
+ * @property bytes    the response payload for ACK_OK/ACK_ERROR, or the first
+ *                    raw bytes read for UNMATCHED (so testers can still report them)
+ */
+class AckResult(val status: AckStatus, val retCode: Int?, val bytes: ByteArray)
+
+/** One written frame plus what came back for it. */
+data class FrameAck(
+    val round: Int,
+    val index: Int,
+    val cmdSet: Int,
+    val cmdId: Int,
+    val dst: Int,
+    val status: AckStatus,
+    val retCode: Int?,
+    val bytes: ByteArray
+)
+
+/** Result of [DumlTransport.sendFramesDetailed]. */
+data class SendReport(val allWritesOk: Boolean, val acks: List<FrameAck>) {
+    fun count(status: AckStatus) = acks.count { it.status == status }
+
+    /** One-line summary, e.g. "ACKs: 38 ok, 2 rejected, 0 unmatched, 2 no reply (of 42)". */
+    fun summary(): String =
+        "ACKs: ${count(AckStatus.ACK_OK)} ok, ${count(AckStatus.ACK_ERROR)} rejected, " +
+        "${count(AckStatus.UNMATCHED)} unmatched, ${count(AckStatus.NO_REPLY)} no reply" +
+        (if (count(AckStatus.WRITE_FAILED) > 0) ", ${count(AckStatus.WRITE_FAILED)} write failed" else "") +
+        " (of ${acks.size})"
 }
 
 /**
  * Sends DUML frames to the controller's local TCP proxy at 127.0.0.1:40009.
  *
- * The proxy expects one frame per TCP connection: open, write, read ACK, close.
- * This matches the original DJI app behaviour exactly.
+ * One frame is sent per TCP connection: open, write, read the reply, close.
  */
 class DumlTransport {
 
@@ -239,7 +323,7 @@ class DumlTransport {
      * matching the DJI proxy contract) with aggressive ACK handling: the ACK
      * read uses the shortest timeout that still reliably drains the proxy
      * response, and the post-ACK settle delay is minimal. This gives a fast
-     * apply (e.g. a 21-frame, 2-round FCC unlock completes in ~6s on a healthy
+     * apply (e.g. a 21-frame, 2-round FCC switch completes in a few seconds on a healthy
      * RC link, vs ~12s with the old generous timeouts).
      *
      * @param onProgress Called with a 0..1 float as frames are sent
@@ -255,6 +339,35 @@ class DumlTransport {
         onProgress: (Float) -> Unit = {}
     ): Boolean {
         if (frames.isEmpty()) return false
+        return sendFramesDetailed(
+            frames, rounds, interFrameDelayMs, interRoundDelayMs, readWindowMs, port,
+            waitForAck = false, onProgress = onProgress
+        ).allWritesOk
+    }
+
+    /**
+     * Same as [sendFrames], but keeps what the proxy returned for every frame
+     * and classifies it (see [DumlBuilder.classifyAck]).
+     *
+     * With [waitForAck] = false the timing is identical to [sendFrames] (one
+     * short read per frame), so this can back the normal apply. With
+     * [waitForAck] = true it keeps reading for up to [readWindowMs] until the
+     * matching response arrives — slower, used by the diagnostic.
+     *
+     * Note: a write that succeeds is NOT proof the aircraft applied anything.
+     * The ACK status is the closest signal available here.
+     */
+    fun sendFramesDetailed(
+        frames: List<ByteArray>,
+        rounds: Int = 1,
+        interFrameDelayMs: Long = 150,
+        interRoundDelayMs: Long = 0,
+        readWindowMs: Int = 80,
+        port: Int = PORT,
+        waitForAck: Boolean = false,
+        onProgress: (Float) -> Unit = {}
+    ): SendReport {
+        if (frames.isEmpty()) return SendReport(false, emptyList())
 
         // If port is the default (40009), scan for the actual working port.
         // If port is explicitly set (e.g. 40007 for LED), use it directly.
@@ -262,14 +375,29 @@ class DumlTransport {
 
         // Attempt every frame regardless of earlier failures, but only report
         // success if every single write succeeded — a partial send is a failed
-        // apply, not a success. Matches sendFramesUnix() (4G) in this file.
+        // apply, not a success.
         val results = mutableListOf<Boolean>()
+        val acks = mutableListOf<FrameAck>()
         val totalSends = frames.size * rounds
         var sent = 0
 
         for (round in 0 until rounds) {
-            for (frame in frames) {
-                results.add(sendOneFrame(frame, readWindowMs, effectivePort))
+            frames.forEachIndexed { index, frame ->
+                val (written, data) = sendOneFrameCapture(frame, readWindowMs, effectivePort, waitForAck)
+                results.add(written)
+                val ack = DumlBuilder.classifyAck(frame, written, data)
+                acks.add(
+                    FrameAck(
+                        round = round,
+                        index = index,
+                        cmdSet = byteAt(frame, 9),
+                        cmdId = byteAt(frame, 10),
+                        dst = byteAt(frame, 5),
+                        status = ack.status,
+                        retCode = ack.retCode,
+                        bytes = ack.bytes
+                    )
+                )
                 sent++
                 onProgress(sent.toFloat() / totalSends)
                 if (interFrameDelayMs > 0) Thread.sleep(interFrameDelayMs)
@@ -278,49 +406,84 @@ class DumlTransport {
                 Thread.sleep(interRoundDelayMs)
             }
         }
-        return allFramesSucceeded(results)
+        return SendReport(allFramesSucceeded(results), acks)
     }
 
     /**
      * Sends a single frame and returns the raw response payload.
      * Used for request/response commands like version inquiry.
      *
-     * The response is a full DUML frame (0x55 header + payload + CRC).
-     * This method extracts and returns just the payload bytes.
+     * The proxy interleaves unrelated telemetry with the answer, so this
+     * scans everything received in the window for the frame that actually
+     * answers [frame] (see [sendAndAwaitResponse]) and returns its payload.
      *
      * @return response payload, or null if no response was received
      */
-    fun sendAndReceive(frame: ByteArray, readWindowMs: Int = 500, port: Int = PORT): ByteArray? {
+    fun sendAndReceive(frame: ByteArray, readWindowMs: Int = 500, port: Int = PORT): ByteArray? =
+        sendAndAwaitResponse(frame, readWindowMs, port)
+
+    /**
+     * Reads the radio's configured region/country code.
+     *
+     * Sends the Wi-Fi country-code query (`07:19`) to the aircraft-side radio
+     * and parses the reply payload for a 2–8 letter code such as `AU` or `DE`.
+     * Two payload variants are tried because the query accepts an optional
+     * band selector; whichever answers first wins.
+     *
+     * @return the region code, or null if the radio did not answer usefully
+     */
+    fun readRegion(readWindowMs: Int = 350): String? {
+        val builder = DumlBuilder()
+        for (payload in listOf(ByteArray(0), byteArrayOf(0xC0.toByte()))) {
+            val frame = try {
+                builder.buildFrame(
+                    DumlFrame(sender = 130, cmdType = 32, cmdSet = 7, cmdId = 0x19, dst = 9, payload = payload)
+                )
+            } catch (_: IllegalArgumentException) {
+                continue
+            }
+            val reply = sendAndAwaitResponse(frame, readWindowMs) ?: continue
+            ApplyPolicy.parseRegionCode(reply)?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Writes [frame] and keeps reading until the response that answers it
+     * arrives or [windowMs] elapses.
+     *
+     * The proxy also streams unrelated telemetry on the same connection, so
+     * the first frame read back is often not the answer. [sendAndReceive]
+     * only looks at that first frame; this scans everything received with
+     * [DumlBuilder.findResponse] (CRC, sequence, routing and command checks).
+     *
+     * @return the validated response payload, or null if none arrived
+     */
+    fun sendAndAwaitResponse(frame: ByteArray, windowMs: Int = 500, port: Int = PORT): ByteArray? {
         var socket: Socket? = null
         try {
             val effectivePort = if (port == PORT) findWorkingPort() else port
             socket = Socket()
             socket.connect(InetSocketAddress(HOST, effectivePort), CONNECT_TIMEOUT_MS)
             socket.tcpNoDelay = true
-            socket.soTimeout = readWindowMs
-
+            socket.soTimeout = 60
             socket.getOutputStream().apply { write(frame); flush() }
-
             val input = socket.getInputStream()
-            val header = readBytes(input, 11) ?: return null
-
-            // Guard against a short read returning fewer than 3 bytes —
-            // indexing header[0..2] for magic/length would otherwise throw.
-            if (header.size < 3) return null
-
-            // Verify magic byte before trusting the encoded length enough to read more
-            if (header[0] != 0x55.toByte()) return null
-
-            // Extract total length from bytes 1-2 (11-bit LE) to know how much more to read
-            val totalLength = (header[1].toInt() and 0xFF) or ((header[2].toInt() and 0x03) shl 8)
-            if (totalLength < 13 || totalLength > 1023) return null
-
-            // Read the rest (payload + 2 CRC bytes)
-            val remaining = readBytes(input, totalLength - 11) ?: return null
-            val response = header + remaining
-
-            return DumlBuilder.validateResponse(frame, response)
-
+            val acc = ByteArrayOutputStream()
+            val buf = ByteArray(2048)
+            val deadline = System.currentTimeMillis() + windowMs
+            while (System.currentTimeMillis() < deadline && acc.size() < 65536) {
+                try {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (n > 0) {
+                        acc.write(buf, 0, n)
+                        DumlBuilder.findResponse(frame, acc.toByteArray())?.let { return it }
+                    }
+                } catch (_: java.net.SocketTimeoutException) { /* read timeout — keep waiting */ }
+                  catch (_: IOException) { break /* connection reset — stop reading */ }
+            }
+            return null
         } catch (_: IOException) {
             return null
         } finally {
@@ -391,11 +554,13 @@ class DumlTransport {
                     val n = input.read(buf)
                     if (n > 0) {
                         acc.write(buf, 0, n)
-                        val s = extractSerial(acc.toByteArray())
+                        val s = SerialParser.extract(acc.toByteArray(), final = false)
                         if (s.isNotEmpty()) return s
                     } else if (n < 0) break
                 } catch (_: IOException) { /* read timeout — keep listening */ }
             }
+            // Window closed: settle on the best candidate seen so far.
+            return SerialParser.extract(acc.toByteArray(), final = true)
         } catch (_: IOException) { /* connection failed */ }
         finally { try { socket?.close() } catch (_: IOException) {} }
         return ""
@@ -415,9 +580,9 @@ class DumlTransport {
                 )
                 val raw = sendAndReadRaw(frame, perQueryMs, port)
                 if (raw.isEmpty()) continue
-                val fromFrame = parseQueryResponse(raw, cmdId)
+                val fromFrame = SerialParser.parseQueryResponse(raw, cmdId)
                 if (fromFrame.isNotEmpty()) return fromFrame
-                val fromScan = extractSerial(raw)
+                val fromScan = SerialParser.extract(raw, final = true)
                 if (fromScan.isNotEmpty()) return fromScan
             }
         }
@@ -446,87 +611,6 @@ class DumlTransport {
             acc.toByteArray()
         } catch (_: IOException) { ByteArray(0) }
         finally { try { socket?.close() } catch (_: IOException) {} }
-    }
-
-    /**
-     * Parses DUML frames out of [data] and returns the serial from the first
-     * frame whose cmdSet is 0 and cmdId equals [expectCmdId] — taking the
-     * longest printable ASCII run (8–32 chars) in that frame's payload.
-     */
-    private fun parseQueryResponse(data: ByteArray, expectCmdId: Int): String {
-        var i = 0
-        while (i < data.size) {
-            if (data[i] != 0x55.toByte()) { i++; continue }
-            if (i + 13 > data.size) break
-            val len = (data[i + 1].toInt() and 0xFF) or ((data[i + 2].toInt() and 0x03) shl 8)
-            if (len < 13 || i + len > data.size) { i++; continue }
-            val cmdSet = data[i + 9].toInt() and 0xFF
-            val cmdId = data[i + 10].toInt() and 0xFF
-            if (cmdSet == 0 && cmdId == expectCmdId) {
-                val payload = data.copyOfRange(i + 11, i + len - 2)
-                val s = longestPrintable(payload, 8, 32)
-                if (isValidSerial(s)) return s
-            }
-            i += len
-        }
-        return ""
-    }
-
-    /**
-     * Extracts a serial from raw bytes: a direct match on the printed 1581…
-     * serial, then the same match after reassembling 55 CC 30 75 chunks.
-     */
-    private fun extractSerial(data: ByteArray): String {
-        SERIAL_REGEX.find(String(data, Charsets.ISO_8859_1))?.let { return it.value }
-        val reassembled = reassembleChunks(data)
-        if (reassembled.isNotEmpty()) {
-            SERIAL_REGEX.find(String(reassembled, Charsets.ISO_8859_1))?.let { return it.value }
-        }
-        return ""
-    }
-
-    /** Reassembles 55 CC 30 75 [len:u32 LE] [payload] chunks into one buffer. */
-    private fun reassembleChunks(data: ByteArray): ByteArray {
-        val out = ByteArrayOutputStream()
-        var i = indexOf(data, CHUNK_MAGIC, 0)
-        while (i in 0..(data.size - 8)) {
-            val len = (data[i + 4].toInt() and 0xFF) or ((data[i + 5].toInt() and 0xFF) shl 8) or
-                      ((data[i + 6].toInt() and 0xFF) shl 16) or ((data[i + 7].toInt() and 0xFF) shl 24)
-            val start = i + 8
-            val end = if (len in 1..data.size && start + len <= data.size) start + len else start
-            if (end > start) out.write(data, start, end - start)
-            i = indexOf(data, CHUNK_MAGIC, maxOf(end, i + 9))
-        }
-        return out.toByteArray()
-    }
-
-    private fun indexOf(haystack: ByteArray, needle: ByteArray, from: Int): Int {
-        if (needle.isEmpty()) return -1
-        var i = maxOf(from, 0)
-        val last = haystack.size - needle.size
-        while (i <= last) {
-            var j = 0
-            while (j < needle.size && haystack[i + j] == needle[j]) j++
-            if (j == needle.size) return i
-            i++
-        }
-        return -1
-    }
-
-    private fun longestPrintable(data: ByteArray, min: Int, max: Int): String {
-        var best = ""
-        val sb = StringBuilder()
-        for (b in data) {
-            val c = b.toInt() and 0xFF
-            if (c in 33..126) {
-                sb.append(c.toChar())
-            } else {
-                if (sb.length in min..max && sb.length > best.length) best = sb.toString()
-                sb.setLength(0)
-            }
-        }
-        if (sb.length in min..max && sb.length > best.length) best = sb.toString()
-        return best
     }
 
     /**
@@ -590,136 +674,72 @@ class DumlTransport {
         finally { try { socket?.close() } catch (_: IOException) {} }
     }
 
-    /**
-     * Fast pre-check for the 4G dongle presence without sending 128 frames.
-     *
-     * Tries to open the abstract-namespace Unix domain socket the 4G module
-     * listens on. If connect() throws immediately (ENOENT/ENOCONN), the dongle
-     * is not attached and 4G activation cannot succeed. This avoids the
-     * 128-frame × 10ms failure loop and gives the user a clear, instant message.
-     *
-     * @return true if the 4G socket is connectable, false if no 4G dongle
-     */
-    fun is4gDonglePresent(): Boolean {
-        var socket: LocalSocket? = null
-        return try {
-            socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
-            socket.connect(LocalSocketAddress(UNIX_SOCKET_4G, LocalSocketAddress.Namespace.ABSTRACT))
-            true
-        } catch (_: IOException) {
-            false
-        } finally {
-            try { socket?.close() } catch (_: IOException) {}
-        }
-    }
-
     // --- Internal helpers ---
 
     /**
      * Sends a single frame via TCP. Used for FCC, CE, LED, device info.
-     * Waits for the ACK so the controller has time to process the frame.
+     * Waits for the ACK so the controller has time to process the frame, and
+     * returns whatever was read so the caller can classify it.
+     *
+     * @param waitForAck false = a single short read (the fast apply path, same
+     *   timing as before); true = keep reading until a matching response shows
+     *   up or [readWindowMs] elapses (diagnostic path).
+     * @return (write succeeded, bytes read back — possibly empty)
      */
-    private fun sendOneFrame(frame: ByteArray, readWindowMs: Int, port: Int = PORT): Boolean {
+    private fun sendOneFrameCapture(
+        frame: ByteArray,
+        readWindowMs: Int,
+        port: Int = PORT,
+        waitForAck: Boolean = false
+    ): Pair<Boolean, ByteArray> {
         var socket: Socket? = null
         try {
             socket = Socket()
             socket.connect(InetSocketAddress(HOST, port), CONNECT_TIMEOUT_MS)
             socket.tcpNoDelay = true
-            // Keep the ACK read timeout tight: the proxy always replies within
-            // tens of milliseconds on a healthy link, and a long timeout only
-            // slows down the apply without making it more reliable.
-            socket.soTimeout = maxOf(readWindowMs.coerceAtMost(120), 20)
+            // Fast path: keep the ACK read timeout tight — the proxy replies
+            // within tens of milliseconds on a healthy link, and a long timeout
+            // only slows down the apply.
+            socket.soTimeout = if (waitForAck) 60 else maxOf(readWindowMs.coerceAtMost(120), 20)
 
             socket.getOutputStream().apply { write(frame); flush() }
 
-            // Wait for the ACK so the controller has time to process, then close.
-            try { socket.getInputStream().read(ackBuffer) } catch (_: IOException) {}
-            return true
-        } catch (_: IOException) { return false }
-        finally { try { socket?.close() } catch (_: IOException) {} }
-    }
-
-    /**
-     * Sends a single frame via Unix domain socket (abstract namespace).
-     * Used for 4G activation. Fire-and-forget: write, flush, close.
-     * No ACK read — the 4G module doesn't respond on this socket.
-     */
-    private fun sendOneFrameUnix(frame: ByteArray): Boolean {
-        var socket: LocalSocket? = null
-        try {
-            socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
-            socket.connect(LocalSocketAddress(UNIX_SOCKET_4G, LocalSocketAddress.Namespace.ABSTRACT))
-
-            socket.getOutputStream().apply { write(frame); flush() }
-            return true
-        } catch (_: IOException) { return false }
-        finally { try { socket?.close() } catch (_: IOException) {} }
-    }
-
-    /**
-     * Sends a list of frames via Unix domain socket for 4G activation.
-     * Fire-and-forget: no ACK read, just write and flush per frame.
-     *
-     * Opens ONE abstract-namespace socket for the entire 128-frame burst and
-     * reuses it for every frame, matching the reference app's persistent
-     * relay-session architecture. This avoids 127 redundant socket connect/
-     * close syscalls (one per frame) and is the 1:1 match with the native
-     * relay send path. If the socket cannot be opened (no 4G dongle), returns
-     * false immediately — callers should pre-check with [is4gDonglePresent]
-     * for a better user message.
-     *
-     * Attempts every frame regardless of per-frame write failures, but only
-     * returns true if every single write succeeded.
-     */
-    fun sendFramesUnix(
-        frames: List<ByteArray>,
-        interFrameDelayMs: Long = 10,
-        onProgress: (Float) -> Unit = {}
-    ): Boolean {
-        if (frames.isEmpty()) return false
-
-        var socket: LocalSocket? = null
-        var allSuccess = true
-        val total = frames.size
-        var sent = 0
-
-        try {
-            socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
-            socket.connect(LocalSocketAddress(UNIX_SOCKET_4G, LocalSocketAddress.Namespace.ABSTRACT))
-            val out = socket.getOutputStream()
-
-            for (frame in frames) {
-                try {
-                    out.apply { write(frame); flush() }
-                } catch (_: IOException) {
-                    allSuccess = false
-                }
-                sent++
-                onProgress(sent.toFloat() / total)
-                if (interFrameDelayMs > 0) Thread.sleep(interFrameDelayMs)
+            val input = socket.getInputStream()
+            if (!waitForAck) {
+                // Fast path: one read into the shared buffer, then a right-sized
+                // copy. The controller is resource-constrained and this runs 42
+                // times per apply and every keepalive tick, so no per-frame
+                // stream object is allocated here.
+                val n = try { input.read(ackBuffer) } catch (_: IOException) { -1 }
+                return true to if (n > 0) ackBuffer.copyOf(n) else EMPTY_BYTES
             }
-        } catch (_: IOException) {
-            // Socket could not be opened (no 4G dongle) — every frame failed.
-            onProgress(1f)
-            return false
-        } finally {
-            try { socket?.close() } catch (_: IOException) {}
-        }
-        return allSuccess
+            val acc = ByteArrayOutputStream()
+            val buf = ByteArray(2048)
+            val deadline = System.currentTimeMillis() + readWindowMs
+            while (System.currentTimeMillis() < deadline && acc.size() < 65536) {
+                try {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (n > 0) {
+                        acc.write(buf, 0, n)
+                        if (DumlBuilder.findResponse(frame, acc.toByteArray()) != null) break
+                    }
+                } catch (_: java.net.SocketTimeoutException) { /* read timeout — keep waiting */ }
+                  catch (_: IOException) { break /* connection reset — stop reading */ }
+            }
+            return true to acc.toByteArray()
+        } catch (_: IOException) { return false to EMPTY_BYTES }
+        finally { try { socket?.close() } catch (_: IOException) {} }
     }
 
-    private fun readBytes(input: java.io.InputStream, count: Int): ByteArray? {
-        val out = ByteArray(count)
-        var read = 0
-        while (read < count) {
-            val n = try { input.read(out, read, count - read) } catch (_: IOException) { return null }
-            if (n <= 0) return if (read > 0) out.copyOf(read) else null
-            read += n
-        }
-        return out
-    }
+    private fun byteAt(frame: ByteArray, i: Int): Int =
+        if (i < frame.size) frame[i].toInt() and 0xFF else 0
+
+    /** Reused ACK read buffer — one read per fast-path frame, no per-frame stream. */
+    private val ackBuffer = ByteArray(2048)
 
     companion object {
+        private val EMPTY_BYTES = ByteArray(0)
         private const val HOST = "127.0.0.1"
         const val PORT = 40009       // Standard DUML proxy port (FCC, CE, device info)
         const val PORT_LED = 40007   // LED control port
@@ -727,16 +747,9 @@ class DumlTransport {
         const val PORT_ALT_2 = 8902
         const val PORT_ALT_3 = 8903
         const val PORT_ALT_4 = 8904
-        // 4G frames go via Unix domain socket, not TCP
-        private const val UNIX_SOCKET_4G = "/duss/mb/0x205"
 
         /** TCP connect timeout for all socket opens to the DUML proxy. */
         private const val CONNECT_TIMEOUT_MS = 2000
-
-        /** The printed aircraft serial pattern (starts 1581, 16–22 chars). */
-        private val SERIAL_REGEX = Regex("1581[0-9A-Z]{12,18}")
-        /** Marker for length-prefixed telemetry chunks: 55 CC 30 75. */
-        private val CHUNK_MAGIC = byteArrayOf(0x55, 0xCC.toByte(), 0x30, 0x75)
 
         /**
          * A serial is usable if it is 8–32 chars, alphanumeric, and not the
@@ -759,7 +772,155 @@ class DumlTransport {
         internal fun allFramesSucceeded(results: List<Boolean>): Boolean =
             results.isNotEmpty() && results.all { it }
     }
+}
 
-    /** Reused read buffer for ACK reads — avoids a per-frame allocation. */
-    private val ackBuffer = ByteArray(2048)
+/**
+ * Pure serial parsing, kept free of sockets so it can be unit-tested.
+ *
+ * The proxy stream is binary: a printed serial is frequently followed by a
+ * checksum byte that happens to be alphanumeric, so a single regex match may
+ * carry extra trailing characters. Occurrences are therefore collected over
+ * the whole listen window and resolved by agreement between them.
+ */
+internal object SerialParser {
+    /** The printed aircraft serial pattern (starts 1581, 16–22 chars). */
+    private val SERIAL_REGEX = Regex("1581[0-9A-Z]{12,18}")
+    /** Marker for length-prefixed telemetry chunks: 55 CC 30 75. */
+    private val CHUNK_MAGIC = byteArrayOf(0x55, 0xCC.toByte(), 0x30, 0x75)
+    private const val MIN_SERIAL_LEN = 14
+
+    /** One regex hit; [terminated] means a non-alphanumeric byte follows it. */
+    data class Candidate(val value: String, val terminated: Boolean)
+
+    /**
+     * Returns the serial found in [data], or "". With [final] false, answers
+     * only once unambiguous (two identical boundary-terminated hits) so the
+     * caller can stop early; with [final] true, picks the best candidate.
+     */
+    fun extract(data: ByteArray, final: Boolean): String {
+        val candidates = findCandidates(data)
+        return if (final) resolve(candidates) else resolveEarly(candidates)
+    }
+
+    /** All serial-looking hits; chunk-reassembled data is preferred when it has any. */
+    fun findCandidates(data: ByteArray): List<Candidate> {
+        val reassembled = reassembleChunks(data)
+        if (reassembled.isNotEmpty()) {
+            val fromChunks = scan(reassembled)
+            if (fromChunks.isNotEmpty()) return fromChunks
+        }
+        return scan(data)
+    }
+
+    private fun scan(data: ByteArray): List<Candidate> {
+        val text = String(data, Charsets.ISO_8859_1)
+        return SERIAL_REGEX.findAll(text).map { m ->
+            val next = m.range.last + 1
+            Candidate(m.value, next < text.length && !isAsciiAlnum(text[next]))
+        }.toList()
+    }
+
+    private fun isAsciiAlnum(c: Char) = c in '0'..'9' || c in 'A'..'Z' || c in 'a'..'z'
+
+    /** Unambiguous already: the same boundary-terminated value seen twice. */
+    fun resolveEarly(candidates: List<Candidate>): String =
+        candidates.filter { it.terminated }
+            .groupingBy { it.value }.eachCount()
+            .filterValues { it >= 2 }
+            .maxByOrNull { it.value }?.key ?: ""
+
+    /** Picks the best serial from every occurrence seen. */
+    fun resolve(candidates: List<Candidate>): String {
+        if (candidates.isEmpty()) return ""
+        // A hit may carry a trailing checksum byte that is alphanumeric, so a
+        // boundary after it proves nothing on its own. Group hits by their
+        // 14-char stem (a different stem is noise), prefer the stem seen most
+        // often (boundary-terminated hits break ties), then keep the longest
+        // prefix that every occurrence in that group agrees on.
+        val byStem = candidates.groupBy { it.value.take(MIN_SERIAL_LEN) }
+        val group = byStem.values.maxWithOrNull(
+            compareBy<List<Candidate>> { it.size }.thenBy { g -> g.count { it.terminated } }
+        )!!
+        var prefix = group[0].value
+        for (c in group) prefix = prefix.commonPrefixWith(c.value)
+        return prefix
+    }
+
+    /**
+     * A version-inquiry reply run is accepted only if it looks like a DJI
+     * serial: starts with 1581, or 14–20 uppercase alphanumerics with at
+     * least 4 digits and 2 letters.
+     */
+    fun looksLikeSerial(s: String): Boolean {
+        if (!DumlTransport.isValidSerial(s)) return false
+        if (s.startsWith("1581")) return true
+        if (s.length !in 14..20) return false
+        if (!s.all { it in '0'..'9' || it in 'A'..'Z' }) return false
+        return s.count { it in '0'..'9' } >= 4 && s.count { it in 'A'..'Z' } >= 2
+    }
+
+    /**
+     * Parses DUML frames out of [data] and returns the serial from the first
+     * frame whose cmdSet is 0 and cmdId equals [expectCmdId]; printable runs
+     * (8–32 chars) in its payload are accepted only if they look like a serial.
+     */
+    fun parseQueryResponse(data: ByteArray, expectCmdId: Int): String {
+        var i = 0
+        while (i < data.size) {
+            if (data[i] != 0x55.toByte()) { i++; continue }
+            if (i + 13 > data.size) break
+            val len = (data[i + 1].toInt() and 0xFF) or ((data[i + 2].toInt() and 0x03) shl 8)
+            if (len < 13 || i + len > data.size) { i++; continue }
+            val cmdSet = data[i + 9].toInt() and 0xFF
+            val cmdId = data[i + 10].toInt() and 0xFF
+            if (cmdSet == 0 && cmdId == expectCmdId) {
+                val payload = data.copyOfRange(i + 11, i + len - 2)
+                val runs = printableRuns(payload, 8, 32).filter { looksLikeSerial(it) }
+                val best = runs.firstOrNull { it.startsWith("1581") } ?: runs.firstOrNull()
+                if (best != null) return best
+            }
+            i += len
+        }
+        return ""
+    }
+
+    /** Reassembles 55 CC 30 75 [len:u32 LE] [payload] chunks into one buffer. */
+    fun reassembleChunks(data: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        var i = indexOf(data, CHUNK_MAGIC, 0)
+        while (i in 0..(data.size - 8)) {
+            val len = (data[i + 4].toInt() and 0xFF) or ((data[i + 5].toInt() and 0xFF) shl 8) or
+                      ((data[i + 6].toInt() and 0xFF) shl 16) or ((data[i + 7].toInt() and 0xFF) shl 24)
+            val start = i + 8
+            val end = if (len in 1..data.size && start + len <= data.size) start + len else start
+            if (end > start) out.write(data, start, end - start)
+            i = indexOf(data, CHUNK_MAGIC, maxOf(end, i + 9))
+        }
+        return out.toByteArray()
+    }
+
+    private fun indexOf(haystack: ByteArray, needle: ByteArray, from: Int): Int {
+        if (needle.isEmpty()) return -1
+        var i = maxOf(from, 0)
+        val last = haystack.size - needle.size
+        while (i <= last) {
+            var j = 0
+            while (j < needle.size && haystack[i + j] == needle[j]) j++
+            if (j == needle.size) return i
+            i++
+        }
+        return -1
+    }
+
+    private fun printableRuns(data: ByteArray, min: Int, max: Int): List<String> {
+        val runs = ArrayList<String>()
+        val sb = StringBuilder()
+        fun flush() { if (sb.length in min..max) runs.add(sb.toString()); sb.setLength(0) }
+        for (b in data) {
+            val c = b.toInt() and 0xFF
+            if (c in 33..126) sb.append(c.toChar()) else flush()
+        }
+        flush()
+        return runs
+    }
 }
