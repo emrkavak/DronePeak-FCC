@@ -36,4 +36,19 @@ class TextCatalogTest {
     fun `unknown payload is preserved`() {
         assertEquals("55 03 ff 21", TextCatalog.operationMessage("55 03 ff 21", AppLanguage.TR))
     }
+
+    @Test
+    fun `diagnostic report header is rebranded`() {
+        // The core header names FreeFCC; the DronePeak layer rebrands it at
+        // render/copy time only and never edits the core report.
+        assertEquals(
+            "DronePeak-FCC FCC diagnostic\nApp: v1.6.3-dp.1 | Time: 14:32:08",
+            TextCatalog.diagnosticReport("FreeFCC FCC diagnostic\nApp: v1.6.3-dp.1 | Time: 14:32:08"))
+    }
+
+    @Test
+    fun `diagnostic report body is untouched when no brand appears`() {
+        assertEquals(" #  set id  dst  status        ret  bytes",
+            TextCatalog.diagnosticReport(" #  set id  dst  status        ret  bytes"))
+    }
 }

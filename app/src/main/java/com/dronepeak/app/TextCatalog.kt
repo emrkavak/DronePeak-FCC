@@ -176,6 +176,15 @@ object TextCatalog {
         }
     }
 
+    /**
+     * Rebrands the diagnostic report for display, clipboard and share. The
+     * verbatim core header names FreeFCC; the build the user is holding is
+     * DronePeak-FCC. Brand only — the diagnostic body (frames, ACK codes,
+     * serials) stays exactly what the core emitted, in both languages: the
+     * report is pasted into GitHub issues untranslated.
+     */
+    fun diagnosticReport(raw: String): String = raw.replace("FreeFCC", "DronePeak-FCC")
+
     private val operationTranslations = listOf(
         // Full sentences first, then fragments; a longer key must always run
         // before a fragment it contains, or the fragment would consume it.

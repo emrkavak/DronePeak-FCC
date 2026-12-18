@@ -937,17 +937,20 @@ private fun DiagnosticCard(state: AppState, language: AppLanguage, viewModel: Co
             }
             if (state.isKeepaliveRunning && !state.isRunningDiagnostic) Note(ui.diagnosticKeepaliveTip)
             if (state.diagnosticReport.isNotEmpty()) {
+                // The core emits "FreeFCC FCC diagnostic"; the DronePeak layer
+                // rebrands it here (render, clipboard, share), never in the core.
+                val report = TextCatalog.diagnosticReport(state.diagnosticReport)
                 HorizontalDivider(color = Line)
                 // Monospace and scrollable on both axes: the per-frame table is
                 // wider than the card on the RC 2 panel.
                 Box(Modifier.fillMaxWidth().heightIn(max = 360.dp)
                     .horizontalScroll(rememberScrollState()).verticalScroll(rememberScrollState())) {
-                    Text(state.diagnosticReport, color = Ink, fontFamily = FontFamily.Monospace,
+                    Text(report, color = Ink, fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp, lineHeight = 14.sp, softWrap = false)
                 }
                 Action(ui.copyReport, Icons.Rounded.ContentCopy, Link, true,
                     Modifier.fillMaxWidth(), outlined = true) {
-                    clipboard.setText(AnnotatedString(state.diagnosticReport))
+                    clipboard.setText(AnnotatedString(report))
                     Toast.makeText(context, ui.reportCopied, Toast.LENGTH_SHORT).show()
                 }
                 Action(ui.shareReport, Icons.Rounded.Share, Link, true,
@@ -955,7 +958,7 @@ private fun DiagnosticCard(state: AppState, language: AppLanguage, viewModel: Co
                     val send = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
                         putExtra(Intent.EXTRA_SUBJECT, ui.diagnosticShareSubject)
-                        putExtra(Intent.EXTRA_TEXT, state.diagnosticReport)
+                        putExtra(Intent.EXTRA_TEXT, report)
                     }
                     runCatching { context.startActivity(Intent.createChooser(send, ui.shareReport)) }
                         .onFailure {
