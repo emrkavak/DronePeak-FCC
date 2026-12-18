@@ -30,6 +30,9 @@ profili geri alınmıştır. Seri numarası işlemleri upstream yöntemiyle çal
 - `DiagnosticReport.kt:24` — rapor başlığı `"FreeFCC FCC diagnostic"` çekirdekte aynen kalır; gösterim, panoya
   kopyalama ve paylaşma `TextCatalog.diagnosticReport` ile `"DronePeak-FCC"` olarak yeniden markalanır. Gövde
   (frameler, ACK kodları, seriler) her dilde çekirdeğin ürettiği metin olarak kalır.
+- İngilizce arayüzdeki işlem günlükleri: `TextCatalog.operationMessage` EN için upstream metnini ham döndürür
+  (`TextCatalog.kt:167`), dolayısıyla EN’de "FreeFCC" geçen operasyon satırları görünebilir (mevcut davranış;
+  yalnızca EN). TR yolu markayı değiştirir (`:171`).
 
 4G çıkarma: `FccViewModel.kt` ve `DumlTransport.kt` içinde upstream v1.6.3’ün salt-okunur 4G link kontrolü
 (`fourGMessage`, `0x205`, `check4gLink`, `is4gDonglePresent`, `WLM_ABSTRACT`, `is4gBusy`, `fourGLinkMode`) tamamen
@@ -105,7 +108,7 @@ Tam üretim ve şeffaflaştırma promptları [drone-prompt.txt](output/design/dr
 
 ## Authenticator activation adapter
 
-Version activation gates ViewModel entry points, boot startup and keepalive service startup/ticks. These checks are accepted adapters; DUML frame contents, transport, lock ownership and timing remain pinned. `tools/verify_upstream.py` strips only the exact activation checks before comparing hardware bodies. See ACTIVATION.md for setup and limitations.
+Version activation gates ViewModel entry points and boot autostart at DronePeak-owned call sites: `MainActivity` calls `viewModel.init()` only after activation, and `ActivationGateReceiver` (the registered boot/package-replaced receiver) checks `ActivationManager.isActivated` before starting the keepalive. The core `FccKeepaliveService` is upstream-verbatim and carries no activation checks — once started, its 2-second re-apply loop runs ungated by design. `tools/verify_upstream.py` proves full-file parity against the pinned upstream commit: it normalizes only the package rename, excludes DronePeak-owned files wholesale, and allows the documented 4G strip in `FccViewModel.kt` and `DumlTransport.kt`; it strips no activation checks because no core file contains any. DUML frame contents, transport, lock ownership and timing remain pinned. See ACTIVATION.md for setup and limitations.
 
 ## Floating shortcut
 
