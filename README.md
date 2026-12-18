@@ -19,7 +19,6 @@ DronePeak does not include, support, or promote Remote ID disabling.
 - Applies FCC radio profiles through local DUML commands.
 - Restores CE mode with the bundled CE restore profile.
 - Keeps FCC active with a foreground keepalive service.
-- Sends 4G activation frames for supported enterprise aircraft and DJI Cellular Dongle 2 setups.
 - Controls aircraft LEDs where supported.
 - Queries controller/device information.
 - Provides Turkish and English UI with a flag selector on the main panel.
@@ -198,7 +197,6 @@ app/src/main/assets/profiles/
   device_info.json
   led_on.json
   led_off.json
-  4g.json
 
 app/src/main/java/com/dronepeak/app/
   MainActivity.kt

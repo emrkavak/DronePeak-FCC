@@ -32,15 +32,10 @@ class DesignPreviewActivity : ComponentActivity() {
                 isHardwareBusy = true, message = "Hardware busy — please wait for the current operation to finish.")
             "applying" -> connected.copy(isHardwareBusy = true, isBusy = true,
                 status = "applying", busyProgress = 0.42f, message = "Enabling FCC mode...")
-            "4g" -> connected.copy(fourGMessage = "All activation frames written successfully — check 4G status on the aircraft.")
-            "4g_error" -> connected.copy(fourGMessage = "4G error: Unix socket unavailable")
-            "4g_sending" -> connected.copy(is4gBusy = true, isHardwareBusy = true, busyProgress = 0.68f)
             "serial" -> connected.copy(isHardwareBusy = true, isProbingSerial = true)
             "manual" -> connected.copy(manualSerial = "1581FZJD000002")
             "info" -> connected.copy(deviceInfo = "Hardware: RC2\nBootloader: 1.0.0.1\nFirmware: 3.1.0.4\n\nRaw payload (26 bytes):\n55 01 02 03 04 05")
             "log" -> connected.copy(logMessages = listOf(
-                "[14:32:08] All activation frames written successfully — check 4G status on the aircraft.",
-                "[14:32:02] Sending 4G activation frames...",
                 "[14:31:45] FCC mode enabled — 21 frames sent",
                 "[14:31:41] Controller connected"))
             "update", "download", "install" -> connected.copy(

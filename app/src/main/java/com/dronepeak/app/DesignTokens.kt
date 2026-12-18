@@ -23,9 +23,6 @@ internal object DP {
     val Amber = Color(0xFFFFC857)
     val Coral = Color(0xFFFF7A85)
 
-    /** Cellular (4G) accent; distinct from link-blue so the tool reads as its own thing. */
-    val Violet = Color(0xFFA78BFF)
-
     /** Containers (cards, dialogs). */
     val PanelShape = RoundedCornerShape(20.dp)
 

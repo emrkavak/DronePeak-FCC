@@ -70,8 +70,7 @@ object UpdateChecker {
         "ce_restore.json",
         "device_info.json",
         "led_on.json",
-        "led_off.json",
-        "4g.json"
+        "led_off.json"
     )
 
     fun fetchLatest(): UpdateInfo? {
@@ -320,19 +319,11 @@ object UpdateChecker {
         require(obj.has("sender")) { "missing sender: $fileName" }
         require(obj.has("cmd_type")) { "missing cmd_type: $fileName" }
         require(obj.has("rounds")) { "missing rounds: $fileName" }
-        if (fileName == "4g.json") {
-            require(obj.has("frame_count")) { "missing frame_count: $fileName" }
-            require(obj.has("cmd_set")) { "missing cmd_set: $fileName" }
-            require(obj.has("cmd_id_start")) { "missing cmd_id_start: $fileName" }
-            require(obj.has("dst")) { "missing dst: $fileName" }
-            require(obj.has("payload_prefix_hex")) { "missing payload_prefix_hex: $fileName" }
-        } else {
-            val frames = obj.getJSONArray("frames")
-            require(frames.length() > 0) { "empty frames: $fileName" }
-            for (i in 0 until frames.length()) {
-                val frame = frames.getJSONObject(i)
-                require(frame.has("s") && frame.has("i") && frame.has("d")) { "invalid frame $i: $fileName" }
-            }
+        val frames = obj.getJSONArray("frames")
+        require(frames.length() > 0) { "empty frames: $fileName" }
+        for (i in 0 until frames.length()) {
+            val frame = frames.getJSONObject(i)
+            require(frame.has("s") && frame.has("i") && frame.has("d")) { "invalid frame $i: $fileName" }
         }
     }
 

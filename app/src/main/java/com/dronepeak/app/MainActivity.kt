@@ -128,7 +128,6 @@ internal class ControllerActions(private val delegate: FccViewModel?) {
     fun enableFcc() { delegate?.enableFcc() }
     fun disableFcc() { delegate?.disableFcc() }
     fun probeSerial() { delegate?.probeSerial() }
-    fun send4gActivationFrames() { delegate?.send4gActivationFrames() }
     fun setLed(on: Boolean) { delegate?.setLed(on) }
     fun toggleAutoFcc() { delegate?.toggleAutoFcc() }
     fun startKeepalive() { delegate?.startKeepalive() }
@@ -465,7 +464,7 @@ private fun RegionStatus(state: AppState, ui: UiText, short: Boolean) {
 @Composable
 private fun ConnectIcon(state: AppState, viewModel: ControllerActions, ui: UiText) {
     FilledTonalIconButton(onClick = { viewModel.connect() },
-        enabled = !state.isHardwareBusy && !state.isBusy && !state.is4gBusy,
+        enabled = !state.isHardwareBusy && !state.isBusy,
         modifier = Modifier.size(48.dp),
         colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = Raised, contentColor = Muted,
             disabledContainerColor = Raised, disabledContentColor = Muted)) {
@@ -476,8 +475,7 @@ private fun ConnectIcon(state: AppState, viewModel: ControllerActions, ui: UiTex
 @Composable
 private fun Controls(state: AppState, viewModel: ControllerActions, modifier: Modifier) {
     val ui = TextCatalog.ui(state.language)
-    val blocked = state.isHardwareBusy || state.isBusy || state.is4gBusy
-    val fourGEnabled = state.isConnected && !blocked
+    val blocked = state.isHardwareBusy || state.isBusy
     val keepaliveEnabled = state.isFccEnabled || state.isKeepaliveRunning
     val ledEnabled = state.isConnected && !state.isLedBusy
     var confirmCe by rememberSaveable { mutableStateOf(false) }
@@ -528,12 +526,12 @@ private fun Controls(state: AppState, viewModel: ControllerActions, modifier: Mo
                         Spacer(Modifier.height(2.dp))
                         Text(ui.working, color = Link, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1)
                     }
-                } else if (state.isBusy || state.is4gBusy) {
+                } else if (state.isBusy) {
                     Column {
                         LinearProgressIndicator(progress = { state.busyProgress.coerceIn(0f, 1f) },
                             modifier = Modifier.fillMaxWidth().height(3.dp), color = Link, trackColor = Raised)
                         Spacer(Modifier.height(2.dp))
-                        Text(if (state.is4gBusy) ui.sending4g else ui.working, color = Link,
+                        Text(ui.working, color = Link,
                             fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1)
                     }
                 } else {
@@ -547,12 +545,9 @@ private fun Controls(state: AppState, viewModel: ControllerActions, modifier: Mo
                 }
             }
             if (roomy) {
-                // Four equal tiles, icon above label: scannable at a glance and easy to hit gloved.
-                // 4G follows upstream's gate (only the hardware lock), not the link state.
+                // Three equal tiles, icon above label: scannable at a glance and easy to hit gloved.
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // Accents are per tool, not per state: cellular, flight, light on, light off.
-                    ToolTile(ui.fourGShort, ui.send4g, Icons.Rounded.CellTower, DP.Violet, fourGEnabled,
-                        state.is4gBusy, Modifier.weight(1f)) { viewModel.send4gActivationFrames() }
+                    // Accents are per tool, not per state: flight, light on, light off.
                     ToolTile(ui.djiFly, ui.djiFly, Icons.Rounded.FlightTakeoff, Link, true,
                         false, Modifier.weight(1f)) { viewModel.launchDjiFly() }
                     ToolTile(ui.ledOn, ui.ledOn, Icons.Rounded.Lightbulb, Warning, ledEnabled,
@@ -562,11 +557,9 @@ private fun Controls(state: AppState, viewModel: ControllerActions, modifier: Mo
                 }
             } else if (short) {
                 // Dense controller settings can leave only ~200dp of height.
-                // Keep 48dp touch targets by putting the four tools on one row;
+                // Keep 48dp touch targets by putting the three tools on one row;
                 // labels carry the meaning when there is no room for icons.
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Tool(ui.fourGShort, ui.send4g, Icons.Rounded.CellTower, fourGEnabled,
-                        state.is4gBusy, Modifier.weight(1f), toolHeight, true) { viewModel.send4gActivationFrames() }
                     Tool(ui.djiFly, ui.djiFly, Icons.Rounded.FlightTakeoff, true,
                         false, Modifier.weight(1f), toolHeight, true) { viewModel.launchDjiFly() }
                     Tool(ui.ledOn, ui.ledOn, Icons.Rounded.Lightbulb, ledEnabled,
@@ -576,12 +569,8 @@ private fun Controls(state: AppState, viewModel: ControllerActions, modifier: Mo
                 }
             } else {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Tool(ui.fourGShort, ui.send4g, Icons.Rounded.CellTower, fourGEnabled,
-                        state.is4gBusy, Modifier.weight(1f), toolHeight) { viewModel.send4gActivationFrames() }
                     Tool(ui.djiFly, ui.djiFly, Icons.Rounded.FlightTakeoff, true,
                         false, Modifier.weight(1f), toolHeight) { viewModel.launchDjiFly() }
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Tool(ui.ledOn, ui.ledOn, Icons.Rounded.Lightbulb, ledEnabled,
                         state.isLedBusy, Modifier.weight(1f), toolHeight) { viewModel.setLed(true) }
                     Tool(ui.ledOff, ui.ledOff, Icons.Rounded.PowerSettingsNew, ledEnabled,
@@ -611,9 +600,8 @@ private fun Controls(state: AppState, viewModel: ControllerActions, modifier: Mo
                 state.isHardwareBusy -> ui.blockedBusy
                 !state.isConnected -> ui.blockedNeedLink
                 state.isLedBusy -> ui.ledBusy
-                state.fourGMessage.isNotEmpty() -> TextCatalog.operationMessage(state.fourGMessage, state.language)
                 state.ledStatus.isNotEmpty() -> TextCatalog.operationMessage(state.ledStatus, state.language)
-                else -> ui.fourGHint
+                else -> ""
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 // Reserve whole text lines so large text never paints half a
@@ -757,7 +745,6 @@ private fun InfoPage(state: AppState, viewModel: ControllerActions, droneModel: 
                 Readout(ui.version, BuildConfig.VERSION_NAME)
                 Readout(ui.aircraftSerial, state.manualSerial.ifEmpty { state.aircraftSerial }.ifEmpty { ui.notDetected })
                 Note(ui.fccWriteNote)
-                Note(ui.fourGHint)
                 Action(if (state.isQueryingInfo) ui.working else ui.query, Icons.Rounded.Memory, Link,
                     state.isConnected && !state.isHardwareBusy && !state.isQueryingInfo,
                     Modifier.fillMaxWidth(), outlined = true) { viewModel.queryDeviceInfo() }
