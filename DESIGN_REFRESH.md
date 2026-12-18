@@ -30,12 +30,19 @@ profili geri alınmıştır. Seri numarası işlemleri upstream yöntemiyle çal
 - `DiagnosticReport.kt:24` — rapor başlığı `"FreeFCC FCC diagnostic"` çekirdekte aynen kalır; gösterim, panoya
   kopyalama ve paylaşma `TextCatalog.diagnosticReport` ile `"DronePeak-FCC"` olarak yeniden markalanır. Gövde
   (frameler, ACK kodları, seriler) her dilde çekirdeğin ürettiği metin olarak kalır.
+- `FccViewModel.kt:955` — güncelleme APK’sı `updates/freefcc_update.apk` olarak hazırlanır ve dosya yöneticilerinde
+  `Android/data/com.dronepeak.app/files/updates/` altında kullanıcıya görünür. Çekirdek dosya birebir korunduğu
+  için yol değiştirilmez; yeniden adlandırmak parity’i bozar.
 
 4G çıkarma: `FccViewModel.kt` ve `DumlTransport.kt` içinde upstream v1.6.3’ün salt-okunur 4G link kontrolü
 (`fourGMessage`, `0x205`, `check4gLink`, `is4gDonglePresent`, `WLM_ABSTRACT`, `is4gBusy`, `fourGLinkMode`) tamamen
 silindi. Çıkarma saf silmedir; eklenen/değiştirilen satır parity hatasıdır. `4g.json`, `MODELS_WITH_4G`, 4G paneli
 ve TextCatalog 4G girdileri yoktur. Upstream’in tanılama raporundaki salt-okunur link-mode satırları (`WlmProbe`
 `0xe07`) çekirdek-birebir olarak korunur — bunlar aktivasyon özelliği değildir.
+
+Çekirdekte bizim derlemede bilinçli olarak ölü kalan yüzey (parity gereği aynen kalır, gelecekte "bağlamayın"):
+`AppState.aircraftFirmware`/`appliedVia` yazılır ama hiçbir sayfa görüntülemez; `FccViewModel.ensureInstallPermission()`
+(~:851) çağırıcısızdır — DronePeak `MainActivity` kurulum iznini kurulum anında kendisi ister.
 
 ## Görsel davranış
 

@@ -64,6 +64,9 @@ no shared instance, so this singleton is their only coordination.
 
 - Any new hardware operation must successfully call `beginHardwareOp()` and call `endHardwareOp()` in a `finally`.
 - Never unlock on behalf of another operation: return immediately when acquisition fails; only the acquiring operation may call `end()`.
+- That invariant rests on call discipline, not the token check, for ViewModel paths: the tokenless `end()`
+  (HardwareLock.kt:74) releases whatever operation currently holds the lock, despite its KDoc claiming otherwise
+  (upstream defect kept for parity). Failed acquisitions return before their `try/finally`, so they never reach `end()`.
 - `setLed` is the deliberate exception: it targets port 40007 while keepalive targets 40009, so it does not take
   the lock. Its KDoc explains why. Preserve that reasoning if you touch it.
 - Upstream busy paths log contention. The Control page renders `isHardwareBusy` directly next to disabled controls,
