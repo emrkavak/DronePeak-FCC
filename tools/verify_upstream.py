@@ -6,15 +6,18 @@ Every core Kotlin file (main and test) and every profile JSON is compared with
 com.freefcc.app -> com.dronepeak.app (package declarations, imports and string
 literals). Any other differing line, including KDoc, is a parity failure.
 
-FccViewModel.kt, DumlTransport.kt and RegionApplier.kt additionally carry the
+FccViewModel.kt and DumlTransport.kt additionally carry the
 documented 4G strip: upstream v1.6.3 kept a read-only 4G link check
 (fourGMessage, 0x205, check4gLink, is4gDonglePresent, WLM_ABSTRACT, is4gBusy,
 fourGLinkMode) which the 4G-removal mandate deleted. That strip is pure
 deletion: after normalization the diff may contain '-' lines only, and every
 contiguous removed block must be 4G-related. Any added or modified line, or a
-removed block without a 4G marker, fails. The read-only link-mode diagnostics
-that were NOT stripped (WlmProbe 0xe07 lines, the "4G link mode" report rows)
-stay identical to upstream and therefore pass untouched.
+removed block without a 4G marker, fails. RegionApplier.kt carried the same
+strip once, but its one edited KDoc line was restored to upstream verbatim
+(commit f7a9ab3), so it is held to plain byte-identity with no exception.
+The read-only link-mode diagnostics that were NOT stripped (WlmProbe 0xe07
+lines, the "4G link mode" report rows) stay identical to upstream and
+therefore pass untouched.
 
 DronePeak-owned identity-layer files are excluded from comparison and listed
 as skipped. No network or hardware access; run from any directory.
@@ -55,7 +58,9 @@ DRONEPEAK_OWNED = frozenset({
 })
 
 # Core files that may additionally show the documented 4G strip.
-STRIP_FILES = frozenset({"FccViewModel.kt", "DumlTransport.kt", "RegionApplier.kt"})
+# RegionApplier.kt is deliberately absent: it was restored to upstream-identical
+# (f7a9ab3), so any difference there is a parity failure, 4G-marked or not.
+STRIP_FILES = frozenset({"FccViewModel.kt", "DumlTransport.kt"})
 
 # A removed block counts as 4G-related when any of its lines mentions one of
 # these. LocalSocket/LocalSocketAddress are listed because those imports existed
