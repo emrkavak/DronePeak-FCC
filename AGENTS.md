@@ -3,19 +3,21 @@
 ## What this is
 
 Single-module Android app (`:app`) — a rebranded fork of [doesthings/FreeFCC](https://github.com/doesthings/FreeFCC)
-(`com.dronepeak.app`). It talks DJI's DUML binary protocol to a controller-local proxy over loopback TCP plus one
-abstract Unix datagram socket, and applies a CE/FCC region change to the aircraft. Compose UI, Turkish default with
-English available.
+(`com.dronepeak.app`). It talks DJI's DUML binary protocol to a controller-local proxy over loopback TCP, reads the
+radio's live link mode from the wireless-link service over an abstract Unix datagram socket, and applies a CE/FCC
+region change to the aircraft. Compose UI, TOTP activation gate, Turkish default with English available.
 
-All app code lives in `app/src/main/java/com/dronepeak/app/`. ~13 files, ~5.5k lines. There is no `src/main/kotlin`,
+All app code lives in `app/src/main/java/com/dronepeak/app/`. ~26 files, ~5.8k lines. There is no `src/main/kotlin`,
 no multi-module split, and no code generation.
 
 ## Current design baseline
 
-The 2026-10-02 redesign intentionally restores FreeFCC hardware behavior at
-`597157bd52120dfeb9677f79a8ad46b6027ce8dc`, per the user's explicit request.
-Only DronePeak identity, language/presentation, and its APK/profile update adapters differ.
-Run `python3 tools/verify_upstream.py` to verify the pinned hardware baseline; see
+The 2026-12-18 merge makes the hardware core line-for-line identical to upstream FreeFCC v1.6.3
+(`c1fe668b92f80d853d5f32e047296e1691590237`), per the user's explicit request. Core files differ from upstream only
+in the package rename plus the documented 4G strip in `FccViewModel.kt` and `DumlTransport.kt` (pure deletion —
+upstream v1.6.3 kept a read-only 4G link check, removed here per the 4G-removal mandate). The DronePeak identity
+layer (branding, TOTP activation gate, floating shortcut, drone model page, TR/EN i18n, update coordinator) is
+excluded from comparison. Run `python3 tools/verify_upstream.py` to verify the pinned hardware baseline; see
 `DESIGN_REFRESH.md` for the accepted exceptions and local visual QA workflow.
 
 ## Commands
@@ -62,6 +64,9 @@ no shared instance, so this singleton is their only coordination.
 
 - Any new hardware operation must successfully call `beginHardwareOp()` and call `endHardwareOp()` in a `finally`.
 - Never unlock on behalf of another operation: return immediately when acquisition fails; only the acquiring operation may call `end()`.
+- That invariant rests on call discipline, not the token check, for ViewModel paths: the tokenless `end()`
+  (HardwareLock.kt:74) releases whatever operation currently holds the lock, despite its KDoc claiming otherwise
+  (upstream defect kept for parity). Failed acquisitions return before their `try/finally`, so they never reach `end()`.
 - `setLed` is the deliberate exception: it targets port 40007 while keepalive targets 40009, so it does not take
   the lock. Its KDoc explains why. Preserve that reasoning if you touch it.
 - Upstream busy paths log contention. The Control page renders `isHardwareBusy` directly next to disabled controls,
@@ -70,29 +75,32 @@ no shared instance, so this singleton is their only coordination.
 ### Protocol layer
 
 - Frames are built from JSON in `app/src/main/assets/profiles/*.json` by `Profiles` + `DumlBuilder`. Adding a command
-  means adding a profile JSON, not writing Kotlin.
-- `Profiles.readProfileJson` prefers `filesDir/upstream_profiles/<name>` over the bundled asset, and
-  `UpdateChecker.downloadProfiles` writes there. **On-device, the in-app profile update shadows the repo copy.**
+  means adding a profile JSON, not writing Kotlin. Profile JSONs ship inside the APK — upstream removed the
+  on-device profile-update feature in v1.6.3, so there is no `filesDir` overlay and no profile downloader.
 - **One frame per TCP connection** (open → write → read ACK → close) matches the DJI proxy contract. Reusing a
   connection for multiple frames breaks it. Do not "optimise" `sendFrames` into a batch.
 - `DumlTransport` scans ports 40009, 40007, 8901-8904 and caches the winner. 40009 is FCC/CE/device-info, 40007 is
-  LED. 4G is not TCP at all — it goes to the abstract socket `/duss/mb/0x205`.
+  LED. The wireless-link service is not TCP at all — `WlmProbe` queries it on the abstract socket `/duss/mb/0xe07`
+  (read-only, best-effort; unknown or missing endpoints report `LinkMode.UNKNOWN`, never a guess).
 - `DumlBuilder.validateResponse` (CRC-8, CRC-16, length, sequence, reversed routing, cmd set/id, response bit) is
-  unit-tested but **only called from `sendAndReceive`**, i.e. the device-info path. `sendOneFrame` and
-  `sendOneFrameUnix` read ACKs and discard them, so "FCC mode enabled" means "every TCP write succeeded", never
-  "the aircraft acknowledged". Do not let copy imply more than that.
-- 4G activation is **fire-and-forget by nature** — the socket never acknowledges. Upstream stores its write result
-  in `fourGMessage`; the panel renders it neutrally and keeps the aircraft-verification instruction. Never render it as confirmed.
+  unit-tested and called from `findResponse`, which `classifyAck` uses to classify every written frame's reply
+  (`AckStatus`: OK / rejected / unmatched / no reply / write failed). Region applies go through `RegionApplier` →
+  `ApplyPolicy`, which reports an honest verdict: `VERIFIED` needs a region readback matching the requested
+  descriptor; frames written without a matching readback are `SENT` (the normal success, what v1.5.x called
+  "FCC enabled"); a readback of the other region is `MISMATCH`. Do not let copy claim more than the verdict says.
+- 4G activation is **removed entirely** (frames, profile, model list, UI, unix-socket write path). The read-only
+  link-mode rows that upstream's diagnostic report keeps (`WlmProbe`, `ApplyPolicy.describeLinkMode`) are
+  core-verbatim reporting, not an activation feature. Never render link mode as user-controllable.
 
 ### State and tone
 
 `AppState` is one flat data class behind a `MutableStateFlow`; the UI reads `viewModel.state` and mutates only via
 ViewModel functions.
 
-- **Never let the UI decide colour by matching user-facing text.** Upstream has no `Tone` / `FourGOutcome` field.
+- **Never let the UI decide colour by matching user-facing text.** Upstream has no severity field.
   Operation and log prose are neutral; color comes only from explicit state such as `isConnected` and `isFccEnabled`.
   `TextCatalog.operationMessage` translates upstream prose for display and does not classify outcomes.
-- `busyProgress` is shared by connect, FCC and 4G. It is not per-operation.
+- `busyProgress` is shared by connect and FCC/CE apply. It is not per-operation.
 
 ### i18n
 
@@ -135,11 +143,11 @@ inside `FccViewModel`, where building the string needs the current language at c
 - JVM unit tests only. `testImplementation` is `junit:junit:4.13.2` and nothing else — **no Robolectric, no
   `androidTest/`, no instrumented tests, no emulator config in CI.** A test touching `Context`, `BuildConfig`,
   `JSONObject`, or any other Android type will not compile. Keep new tests on pure logic; extract it into an
-  `internal object` if it currently lives in the ViewModel (see `SerialResolution`).
+  `internal object` if it currently lives in the ViewModel (see `SerialParser`, `ApplyPolicy`, `WlmProbe`).
 - **No hardware in CI.** DUML behaviour is only verifiable on a real RC controller. A green `./gradlew test` is not
   evidence that a protocol change works, and should not be reported as such.
-- The update flow has no test seam (real `HttpURLConnection` + `DownloadManager`). Test the pure parts: version
-  comparison, profile JSON validation, serial resolution.
+- The update flow has no test seam (real `HttpURLConnection` + `DownloadManager`). Test the pure parts: APK
+  metadata/zip-signature checks, ACK classification, apply policy, serial parsing, link-mode description.
 
 ## Release
 
@@ -148,9 +156,9 @@ Read this before cutting a tag.
 1. `versionName` must equal the tag with the leading `v` stripped — `release.yml` asserts this against
    `output-metadata.json`.
 2. **Bump `versionCode` in `app/build.gradle.kts` *and* the hardcoded literal in `.github/workflows/release.yml`.**
-   The workflow asserts `versionCode` equals a fixed string. `README.md` and `DRONEPEAK_RELEASE.md` only mention the
-   first one, so bumping just that silently breaks every release at the verify step.
-3. Tag format `v<versionName>`, e.g. `v1.5.5-dp.1`. Pushing the tag triggers `release.yml`, which builds a signed
+   The workflow asserts `versionCode` equals a fixed string. `README.md` and `DRONEPEAK_RELEASE.md` remind about
+   both files; bumping just the Gradle file silently breaks every release at the verify step.
+3. Tag format `v<versionName>`, e.g. `v1.6.3-dp.1`. Pushing the tag triggers `release.yml`, which builds a signed
    APK and publishes it as a release asset.
 4. Never change `applicationId` or `namespace` away from `com.dronepeak.app`. Android will refuse to update over a
    differently-identified package and the in-app updater depends on it.
@@ -168,43 +176,55 @@ git checkout main
 git merge upstream/main
 ```
 
-DronePeak-owned on conflict: `app/build.gradle.kts` (namespace/applicationId), `MainActivity.kt`,
-`TextCatalog.kt`, `UpdateChecker.kt`, `res/drawable/dronepeak_icon.png`, `AndroidManifest.xml` label,
-`.github/workflows/release.yml`. Profile JSON merges clean normally.
+DronePeak-owned on conflict (the authoritative set is `DRONEPEAK_OWNED` in `tools/verify_upstream.py`):
+`app/build.gradle.kts` (namespace/applicationId), `MainActivity.kt`, `TextCatalog.kt`, `DesignTokens.kt`,
+`UpdateChecker.kt` + `UpdateDiagnostics.kt` + install coordinator/receiver, the TOTP gate files
+(`Totp.kt`, `ActivationManager.kt`, `ActivationScreen.kt`, `ActivationGateReceiver.kt`), the floating shortcut
+files, `DronePeakApp.kt`, `DroneModels.kt`, `res/drawable/dronepeak_icon.png`, `AndroidManifest.xml` (label +
+gate wiring), `.github/workflows/release.yml`. Profile JSON merges clean normally.
+`FccViewModel.kt` and `DumlTransport.kt` are core but carry the documented 4G strip — resolve them from upstream
+and re-apply the strip, keeping it pure deletion.
 
-**Asymmetry that is easy to "fix" wrongly:** APK updates come from DronePeak releases
-(`BuildConfig.DRONEPEAK_REPO`), but profile JSON updates are fetched from **upstream** FreeFCC raw
-(`UpdateChecker.UPSTREAM_REPO`). They are meant to be different.
+**Activation gate rule for every future merge:** the core `BootReceiver` is upstream-verbatim and ungated, and it
+must stay **unregistered** in the manifest. The DronePeak-owned `ActivationGateReceiver` is the registered
+BOOT_COMPLETED / MY_PACKAGE_REPLACED receiver; it checks `ActivationManager.isActivated` before restarting the
+keepalive. Re-registering the core `BootReceiver` (directly or by taking upstream's manifest block) silently
+bypasses the activation gate and lets hardware run before TOTP activation. Never "fix" the unregistered receiver.
+
+APK updates come from DronePeak releases (`BuildConfig.DRONEPEAK_REPO`). Upstream v1.6.3 removed the on-device
+profile-update feature; profile JSONs ship inside the APK and change only through a full app update. There is no
+`UPSTREAM_REPO` profile adapter — do not reintroduce one.
 
 ### Behaviours a past merge dropped — check these after every merge
 
 The 2026-09-09 integration of upstream v1.5.5 silently lost four things, all of which showed up as "the button
-doesn't work":
+doesn't work". The 2026-12-18 v1.6.3 merge verified all three survivors present *and called*; the fourth is gone
+with the 4G feature:
 
 | Behaviour | Where it lives now |
 | --- | --- |
 | Active serial query before the passive listen (`probeSerialActive` then `probeSerial`, 8s not 2s) | `FccViewModel.probeSerial` + `getOrProbeSerial` |
 | Manual aircraft serial entry, highest priority in resolution | `InfoPage` → `ManualSerial`, `setManualSerial` |
 | `isProbingSerial` state so a scan can show progress | `AppState` |
-| `MODELS_WITH_4G` used for an advisory log line | `SerialResolution.modelHint` + `send4gActivationFrames` |
 
-`DumlTransport.probeSerialActive()` still exists but had **zero callers** after that merge — a function that is
-present is not a function that is wired up. After merging upstream, confirm each of the four is still *called*.
+`DumlTransport.probeSerialActive()` still exists but had **zero callers** after the 2026-09-09 merge — a function
+that is present is not a function that is wired up. After merging upstream, confirm each row above is still
+*called*.
 
-Also check that upstream's KDoc for `send4gActivationFrames` survived. A previous merge replaced it with a comment
-describing a model allowlist guard that does not exist in the code, which would mislead the next reader into
-"fixing" a guard that was intentionally dropped.
+`tools/verify_upstream.py` now enforces full-file parity (including KDoc) against the pinned upstream commit, so
+upstream comments that record protocol or hardware reasoning cannot silently drift in core files — any edit fails
+the script. It also fails if `4g.json` reappears or a profile has no upstream counterpart.
 
 ## Scope guardrail
 
 `NO_REMOTE_ID.md` is a hard product constraint: **Remote ID disabling is out of scope and will not be added.** Do not
-add it, stub it, or propose it. FCC/CE region switching, keepalive, 4G activation, LED control and device info are in
-scope.
+add it, stub it, or propose it. FCC/CE region switching, keepalive, LED control, device info and diagnostics are in
+scope. The 4G activation feature is removed and stays removed — do not reintroduce it from an upstream merge.
 
 ## Conventions
 
 - Branches: `feat/…`, `fix/…`, `release/…`, merged into `main` by PR (see `git log --merges`).
-- Commits: Conventional Commits — `feat:`, `fix:`, `fix(4g):`, `chore:`, `ci:`, `docs:`.
+- Commits: Conventional Commits — `feat:`, `fix:`, `chore:`, `ci:`, `docs:`.
 - Comment style is unusually deliberate: classes and non-obvious branches carry KDoc explaining the *protocol or
   hardware reasoning*, often citing an observed timing or a real failure. Comments that merely restate the code do
   not exist here. Match that when editing — and do not delete a comment that records why something is the way it is.

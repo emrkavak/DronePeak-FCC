@@ -3,6 +3,7 @@ package com.dronepeak.app
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
@@ -13,6 +14,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -35,6 +37,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -42,6 +45,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,7 +76,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         consumeControlIntent(intent)
-        viewModel.init()
+        // No ViewModel init before the activation gate: init() starts auto-FCC
+        // (a hardware operation) and the update check. AppRoot calls it again
+        // right after a successful activation; the core's own initialized
+        // guard makes the second call a no-op.
+        if (ActivationManager.isActivated(this)) viewModel.init()
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.rgb(10, 14, 17)),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.rgb(10, 14, 17))
@@ -84,7 +92,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        viewModel.onAppResumed()
         FloatingShortcutController.visible(this, true)
     }
 
@@ -128,21 +135,18 @@ internal class ControllerActions(private val delegate: FccViewModel?) {
     fun enableFcc() { delegate?.enableFcc() }
     fun disableFcc() { delegate?.disableFcc() }
     fun probeSerial() { delegate?.probeSerial() }
-    fun send4gActivationFrames() { delegate?.send4gActivationFrames() }
     fun setLed(on: Boolean) { delegate?.setLed(on) }
     fun toggleAutoFcc() { delegate?.toggleAutoFcc() }
     fun startKeepalive() { delegate?.startKeepalive() }
     fun stopKeepalive() { delegate?.stopKeepalive() }
     fun launchDjiFly() { delegate?.launchDjiFly() }
     fun queryDeviceInfo() { delegate?.queryDeviceInfo() }
+    fun runFccDiagnostic() { delegate?.runFccDiagnostic() }
     fun setManualSerial(serial: String) { delegate?.setManualSerial(serial) }
-    fun setLanguage(language: AppLanguage) { delegate?.setLanguage(language) }
     fun checkForUpdates(force: Boolean) { delegate?.checkForUpdates(force) }
-    fun cancelUpdateDownload() { delegate?.cancelUpdateDownload() }
     fun installUpdate() { delegate?.installUpdate() }
     fun reDownloadUpdate() { delegate?.reDownloadUpdate() }
     fun downloadUpdate() { delegate?.downloadUpdate() }
-    fun downloadProfileUpdate() { delegate?.downloadProfileUpdate() }
 }
 
 /**
@@ -156,13 +160,38 @@ private fun AppRoot(viewModel: FccViewModel, controlRequest: Int, closeRequested
     val shortcut by FloatingShortcutController.state.collectAsStateWithLifecycle()
     val actions = remember(viewModel) { ControllerActions(viewModel) }
     val context = LocalContext.current
-    val ui = TextCatalog.ui(state.language)
+    // Language and activation are DronePeak UI-layer state: the upstream core
+    // AppState has neither field, and no hardware path may depend on them.
+    val prefs = remember { context.getSharedPreferences("dronepeak", android.content.Context.MODE_PRIVATE) }
+    var language by remember { mutableStateOf(AppLanguage.fromPref(prefs.getString("language", null))) }
+    var isActivated by remember { mutableStateOf(ActivationManager.isActivated(context)) }
+    var activationFailed by remember { mutableStateOf(false) }
+    val setLanguage: (AppLanguage) -> Unit = { next ->
+        language = next
+        prefs.edit().putString("language", next.prefValue).apply()
+    }
+    val ui = TextCatalog.ui(language)
     var offerPermission by rememberSaveable { mutableStateOf(FloatingShortcutController.needsPermissionIntro(context)) }
-    if (!state.isActivated) {
-        ActivationScreen(state, { viewModel.activate(it) }, { viewModel.clearActivationError() },
-            { viewModel.setLanguage(it) }, { (context as? android.app.Activity)?.finish() })
+    if (!isActivated) {
+        // The activation screen is the only surface before the gate opens;
+        // every controller-facing control lives behind it.
+        ActivationScreen(
+            language = language,
+            activationFailed = activationFailed,
+            activate = { code ->
+                if (ActivationManager.activate(context, code)) {
+                    isActivated = true
+                    activationFailed = false
+                    viewModel.init()
+                } else {
+                    activationFailed = true
+                }
+            },
+            clearError = { activationFailed = false },
+            setLanguage = setLanguage,
+            exit = { (context as? android.app.Activity)?.finish() })
     } else {
-        ControllerDashboard(state, actions, controlRequest = controlRequest)
+        ControllerDashboard(state, language, setLanguage, actions, controlRequest = controlRequest)
     }
     if (closeRequested) ShortcutCloseDialog(ui, dismissClose)
     if (!closeRequested && offerPermission && shortcut.issue == ShortcutIssue.PERMISSION) {
@@ -182,8 +211,9 @@ private fun AppRoot(viewModel: FccViewModel, controlRequest: Int, closeRequested
 }
 
 @Composable
-internal fun ControllerDashboard(state: AppState, viewModel: ControllerActions, initialPage: Int = 0, controlRequest: Int = 0) {
-    val ui = TextCatalog.ui(state.language)
+internal fun ControllerDashboard(state: AppState, language: AppLanguage, setLanguage: (AppLanguage) -> Unit,
+    viewModel: ControllerActions, initialPage: Int = 0, controlRequest: Int = 0) {
+    val ui = TextCatalog.ui(language)
     val pager = rememberPagerState(initialPage = initialPage) { 4 }
     // Presentation-only choice shared by the Control hero and the Info picker; see DroneModels.kt.
     val appContext = LocalContext.current
@@ -191,20 +221,20 @@ internal fun ControllerDashboard(state: AppState, viewModel: ControllerActions, 
     val scope = rememberCoroutineScope()
     LaunchedEffect(controlRequest) { if (controlRequest > 0) pager.scrollToPage(0) }
     Column(Modifier.fillMaxSize().background(Graphite).windowInsetsPadding(WindowInsets.safeDrawing)) {
-        Header(state, viewModel, pager.currentPage == 0)
+        Header(state, language, setLanguage, viewModel, pager.currentPage == 0)
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val rail = maxWidth >= 600.dp || (maxWidth >= 560.dp && maxWidth > maxHeight)
             val select: (Int) -> Unit = { scope.launch { pager.animateScrollToPage(it) } }
             val pages: @Composable (Modifier) -> Unit = { modifier ->
                 HorizontalPager(state = pager, modifier = modifier) { page ->
                     when (page) {
-                        0 -> ControlPage(state, viewModel, droneModel)
-                        1 -> InfoPage(state, viewModel, droneModel) {
+                        0 -> ControlPage(state, language, viewModel, droneModel)
+                        1 -> InfoPage(state, language, viewModel, droneModel) {
                             droneModel = it
                             DroneModelStore.set(appContext, it)
                         }
-                        2 -> LogPage(state)
-                        else -> UpdatePage(state, viewModel)
+                        2 -> LogPage(state, language)
+                        else -> UpdatePage(state, language, viewModel)
                     }
                 }
             }
@@ -224,8 +254,9 @@ internal fun ControllerDashboard(state: AppState, viewModel: ControllerActions, 
 }
 
 @Composable
-private fun Header(state: AppState, viewModel: ControllerActions, showShortcut: Boolean) {
-    val ui = TextCatalog.ui(state.language)
+private fun Header(state: AppState, language: AppLanguage, setLanguage: (AppLanguage) -> Unit,
+                   viewModel: ControllerActions, showShortcut: Boolean) {
+    val ui = TextCatalog.ui(language)
     Row(
         Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -246,13 +277,13 @@ private fun Header(state: AppState, viewModel: ControllerActions, showShortcut: 
         // Same tonal pill language as every other secondary control; 40dp visual height, and
         // Material inflates the touch target to 48dp.
         FilledTonalButton(onClick = {
-            viewModel.setLanguage(if (state.language == AppLanguage.TR) AppLanguage.EN else AppLanguage.TR)
+            setLanguage(if (language == AppLanguage.TR) AppLanguage.EN else AppLanguage.TR)
         }, modifier = Modifier.height(40.dp).semantics { contentDescription = ui.language },
             shape = CircleShape, contentPadding = PaddingValues(horizontal = 14.dp),
             colors = ButtonDefaults.filledTonalButtonColors(containerColor = Raised, contentColor = Ink)) {
             Icon(Icons.Rounded.Language, null, Modifier.size(18.dp), tint = Link)
             Spacer(Modifier.width(6.dp))
-            Text(state.language.shortName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text(language.shortName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
         }
     }
     HorizontalDivider(color = Line, thickness = 1.dp)
@@ -363,28 +394,29 @@ private fun Navigation(ui: UiText, current: Int, update: Boolean, rail: Boolean,
  * components. Only secondary feedback may scroll; no action is hidden in a fold.
  */
 @Composable
-private fun ControlPage(state: AppState, viewModel: ControllerActions, droneModel: DroneModel) {
+private fun ControlPage(state: AppState, language: AppLanguage, viewModel: ControllerActions, droneModel: DroneModel) {
     BoxWithConstraints(Modifier.fillMaxSize().padding(12.dp)) {
         val landscape = maxWidth >= 540.dp || (maxWidth >= 460.dp && maxWidth > maxHeight)
         if (landscape) {
             Row(Modifier.widthIn(max = 1040.dp).heightIn(max = 520.dp).fillMaxSize()
                 .align(Alignment.Center), horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                AircraftPanel(state, viewModel, droneModel, Modifier.weight(0.43f).fillMaxHeight())
-                Controls(state, viewModel, Modifier.weight(0.57f).heightIn(max = 380.dp).fillMaxHeight())
+                AircraftPanel(state, language, viewModel, droneModel, Modifier.weight(0.43f).fillMaxHeight())
+                Controls(state, language, viewModel, Modifier.weight(0.57f).heightIn(max = 380.dp).fillMaxHeight())
             }
         } else {
             Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                AircraftPanel(state, viewModel, droneModel, Modifier.weight(1f).fillMaxWidth())
-                Controls(state, viewModel, Modifier.fillMaxWidth().height(372.dp))
+                AircraftPanel(state, language, viewModel, droneModel, Modifier.weight(1f).fillMaxWidth())
+                Controls(state, language, viewModel, Modifier.fillMaxWidth().height(372.dp))
             }
         }
     }
 }
 
 @Composable
-private fun AircraftPanel(state: AppState, viewModel: ControllerActions, droneModel: DroneModel, modifier: Modifier) {
-    val ui = TextCatalog.ui(state.language)
+private fun AircraftPanel(state: AppState, language: AppLanguage, viewModel: ControllerActions,
+                          droneModel: DroneModel, modifier: Modifier) {
+    val ui = TextCatalog.ui(language)
     val connected = state.isConnected
     CardShell(modifier) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -459,13 +491,26 @@ private fun RegionStatus(state: AppState, ui: UiText, short: Boolean) {
                     fontWeight = FontWeight.Medium, maxLines = 1)
             }
         }
+        // Region verification (upstream v1.6.3): the radio's own readback,
+        // shown only when it answered. Colour comes from the explicit
+        // fccOutcome state, never from message text.
+        if (state.regionReadback.isNotEmpty()) {
+            Text("${ui.regionReadback}: ${state.regionReadback}",
+                color = when (state.fccOutcome) {
+                    "verified" -> Ink
+                    "mismatch" -> Warning
+                    else -> Muted
+                },
+                fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 15.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 
 @Composable
 private fun ConnectIcon(state: AppState, viewModel: ControllerActions, ui: UiText) {
     FilledTonalIconButton(onClick = { viewModel.connect() },
-        enabled = !state.isHardwareBusy && !state.isBusy && !state.is4gBusy,
+        enabled = !state.isHardwareBusy && !state.isBusy,
         modifier = Modifier.size(48.dp),
         colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = Raised, contentColor = Muted,
             disabledContainerColor = Raised, disabledContentColor = Muted)) {
@@ -474,10 +519,9 @@ private fun ConnectIcon(state: AppState, viewModel: ControllerActions, ui: UiTex
 }
 
 @Composable
-private fun Controls(state: AppState, viewModel: ControllerActions, modifier: Modifier) {
-    val ui = TextCatalog.ui(state.language)
-    val blocked = state.isHardwareBusy || state.isBusy || state.is4gBusy
-    val fourGEnabled = state.isConnected && !blocked
+private fun Controls(state: AppState, language: AppLanguage, viewModel: ControllerActions, modifier: Modifier) {
+    val ui = TextCatalog.ui(language)
+    val blocked = state.isHardwareBusy || state.isBusy
     val keepaliveEnabled = state.isFccEnabled || state.isKeepaliveRunning
     val ledEnabled = state.isConnected && !state.isLedBusy
     var confirmCe by rememberSaveable { mutableStateOf(false) }
@@ -528,18 +572,18 @@ private fun Controls(state: AppState, viewModel: ControllerActions, modifier: Mo
                         Spacer(Modifier.height(2.dp))
                         Text(ui.working, color = Link, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1)
                     }
-                } else if (state.isBusy || state.is4gBusy) {
+                } else if (state.isBusy) {
                     Column {
                         LinearProgressIndicator(progress = { state.busyProgress.coerceIn(0f, 1f) },
                             modifier = Modifier.fillMaxWidth().height(3.dp), color = Link, trackColor = Raised)
                         Spacer(Modifier.height(2.dp))
-                        Text(if (state.is4gBusy) ui.sending4g else ui.working, color = Link,
+                        Text(ui.working, color = Link,
                             fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1)
                     }
                 } else {
                     // Upstream messages have no severity field. Keep prose neutral;
                     // never infer outcomes or colors from translated text fragments.
-                    Text(TextCatalog.operationMessage(state.message, state.language).ifEmpty {
+                    Text(TextCatalog.operationMessage(state.message, language).ifEmpty {
                         if (state.isConnected) ui.readyApplyFcc else ui.connectHint
                     }, color = Muted, fontSize = 12.sp, lineHeight = 16.sp,
                         maxLines = if (short) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis,
@@ -547,12 +591,9 @@ private fun Controls(state: AppState, viewModel: ControllerActions, modifier: Mo
                 }
             }
             if (roomy) {
-                // Four equal tiles, icon above label: scannable at a glance and easy to hit gloved.
-                // 4G follows upstream's gate (only the hardware lock), not the link state.
+                // Three equal tiles, icon above label: scannable at a glance and easy to hit gloved.
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // Accents are per tool, not per state: cellular, flight, light on, light off.
-                    ToolTile(ui.fourGShort, ui.send4g, Icons.Rounded.CellTower, DP.Violet, fourGEnabled,
-                        state.is4gBusy, Modifier.weight(1f)) { viewModel.send4gActivationFrames() }
+                    // Accents are per tool, not per state: flight, light on, light off.
                     ToolTile(ui.djiFly, ui.djiFly, Icons.Rounded.FlightTakeoff, Link, true,
                         false, Modifier.weight(1f)) { viewModel.launchDjiFly() }
                     ToolTile(ui.ledOn, ui.ledOn, Icons.Rounded.Lightbulb, Warning, ledEnabled,
@@ -562,11 +603,9 @@ private fun Controls(state: AppState, viewModel: ControllerActions, modifier: Mo
                 }
             } else if (short) {
                 // Dense controller settings can leave only ~200dp of height.
-                // Keep 48dp touch targets by putting the four tools on one row;
+                // Keep 48dp touch targets by putting the three tools on one row;
                 // labels carry the meaning when there is no room for icons.
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Tool(ui.fourGShort, ui.send4g, Icons.Rounded.CellTower, fourGEnabled,
-                        state.is4gBusy, Modifier.weight(1f), toolHeight, true) { viewModel.send4gActivationFrames() }
                     Tool(ui.djiFly, ui.djiFly, Icons.Rounded.FlightTakeoff, true,
                         false, Modifier.weight(1f), toolHeight, true) { viewModel.launchDjiFly() }
                     Tool(ui.ledOn, ui.ledOn, Icons.Rounded.Lightbulb, ledEnabled,
@@ -576,12 +615,8 @@ private fun Controls(state: AppState, viewModel: ControllerActions, modifier: Mo
                 }
             } else {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Tool(ui.fourGShort, ui.send4g, Icons.Rounded.CellTower, fourGEnabled,
-                        state.is4gBusy, Modifier.weight(1f), toolHeight) { viewModel.send4gActivationFrames() }
                     Tool(ui.djiFly, ui.djiFly, Icons.Rounded.FlightTakeoff, true,
                         false, Modifier.weight(1f), toolHeight) { viewModel.launchDjiFly() }
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Tool(ui.ledOn, ui.ledOn, Icons.Rounded.Lightbulb, ledEnabled,
                         state.isLedBusy, Modifier.weight(1f), toolHeight) { viewModel.setLed(true) }
                     Tool(ui.ledOff, ui.ledOff, Icons.Rounded.PowerSettingsNew, ledEnabled,
@@ -611,18 +646,25 @@ private fun Controls(state: AppState, viewModel: ControllerActions, modifier: Mo
                 state.isHardwareBusy -> ui.blockedBusy
                 !state.isConnected -> ui.blockedNeedLink
                 state.isLedBusy -> ui.ledBusy
-                state.fourGMessage.isNotEmpty() -> TextCatalog.operationMessage(state.fourGMessage, state.language)
-                state.ledStatus.isNotEmpty() -> TextCatalog.operationMessage(state.ledStatus, state.language)
-                else -> ui.fourGHint
+                state.ledStatus.isNotEmpty() -> TextCatalog.operationMessage(state.ledStatus, language)
+                else -> ""
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 // Reserve whole text lines so large text never paints half a
                 // clipped line. Feedback can scroll without moving any control.
                 val lineHeight = 15 * fontScale
                 val lines = (maxHeight.value / lineHeight).toInt().coerceAtLeast(1)
-                Text(feedback, color = Muted, fontSize = 11.sp, lineHeight = 15.sp,
-                    modifier = Modifier.fillMaxWidth().heightIn(max = (lines * lineHeight).dp)
-                        .verticalScroll(rememberScrollState()))
+                Column(Modifier.fillMaxWidth().heightIn(max = (lines * lineHeight).dp)
+                    .verticalScroll(rememberScrollState())) {
+                    // Per-frame ACK summary of the last apply (upstream v1.6.3 shows it
+                    // whenever the region could not be verified): technical, monospace,
+                    // never classified into a colour.
+                    if (state.lastAckSummary.isNotEmpty() && state.fccOutcome != "verified") {
+                        Text(TextCatalog.operationMessage(state.lastAckSummary, language), color = Muted,
+                            fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 15.sp)
+                    }
+                    Text(feedback, color = Muted, fontSize = 11.sp, lineHeight = 15.sp)
+                }
             }
         }
     }
@@ -746,9 +788,9 @@ private fun Toggle(label: String, checked: Boolean, description: String, modifie
 }
 
 @Composable
-private fun InfoPage(state: AppState, viewModel: ControllerActions, droneModel: DroneModel,
+private fun InfoPage(state: AppState, language: AppLanguage, viewModel: ControllerActions, droneModel: DroneModel,
                      selectDroneModel: (DroneModel) -> Unit) {
-    val ui = TextCatalog.ui(state.language)
+    val ui = TextCatalog.ui(language)
     ScrollPage(ui.deviceInfo, ui.infoSubtitle) {
         CardShell(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -757,7 +799,6 @@ private fun InfoPage(state: AppState, viewModel: ControllerActions, droneModel: 
                 Readout(ui.version, BuildConfig.VERSION_NAME)
                 Readout(ui.aircraftSerial, state.manualSerial.ifEmpty { state.aircraftSerial }.ifEmpty { ui.notDetected })
                 Note(ui.fccWriteNote)
-                Note(ui.fourGHint)
                 Action(if (state.isQueryingInfo) ui.working else ui.query, Icons.Rounded.Memory, Link,
                     state.isConnected && !state.isHardwareBusy && !state.isQueryingInfo,
                     Modifier.fillMaxWidth(), outlined = true) { viewModel.queryDeviceInfo() }
@@ -766,13 +807,14 @@ private fun InfoPage(state: AppState, viewModel: ControllerActions, droneModel: 
                 }
                 if (state.deviceInfo.isNotEmpty()) {
                     HorizontalDivider(color = Line)
-                    Text(TextCatalog.operationMessage(state.deviceInfo, state.language), color = Ink,
+                    Text(TextCatalog.operationMessage(state.deviceInfo, language), color = Ink,
                         fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 19.sp)
                 }
             }
         }
+        DiagnosticCard(state, language, viewModel)
         DronePicker(ui, droneModel, selectDroneModel)
-        ManualSerial(state, viewModel)
+        ManualSerial(state, language, viewModel)
         CardShell(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 MicroLabel(ui.sourceAndLicense)
@@ -838,8 +880,8 @@ private fun DronePicker(ui: UiText, selected: DroneModel, select: (DroneModel) -
 }
 
 @Composable
-private fun ManualSerial(state: AppState, viewModel: ControllerActions) {
-    val ui = TextCatalog.ui(state.language)
+private fun ManualSerial(state: AppState, language: AppLanguage, viewModel: ControllerActions) {
+    val ui = TextCatalog.ui(language)
     var serial by rememberSaveable(state.manualSerial, state.aircraftSerial) {
         mutableStateOf(state.manualSerial.ifEmpty { state.aircraftSerial })
     }
@@ -871,9 +913,66 @@ private fun ManualSerial(state: AppState, viewModel: ControllerActions) {
     }
 }
 
+/**
+ * FCC diagnostic (upstream v1.6.3): sends one round of the FCC profile, waits
+ * for each ACK, and shows a per-frame report users can copy or share into a
+ * GitHub issue.
+ */
 @Composable
-private fun LogPage(state: AppState) {
-    val ui = TextCatalog.ui(state.language)
+private fun DiagnosticCard(state: AppState, language: AppLanguage, viewModel: ControllerActions) {
+    val ui = TextCatalog.ui(language)
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    CardShell(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            MicroLabel(ui.fccDiagnostic)
+            Note(ui.fccDiagnosticHint)
+            Action(if (state.isRunningDiagnostic) ui.working else ui.runDiagnostic,
+                Icons.Rounded.Troubleshoot, Link,
+                state.isConnected && !state.isHardwareBusy && !state.isRunningDiagnostic,
+                Modifier.fillMaxWidth(), outlined = true) { viewModel.runFccDiagnostic() }
+            // A disabled control says why, directly under it.
+            if (!state.isRunningDiagnostic && (!state.isConnected || state.isHardwareBusy)) {
+                Note(if (!state.isConnected) ui.blockedNeedLink else ui.blockedBusy)
+            }
+            if (state.isKeepaliveRunning && !state.isRunningDiagnostic) Note(ui.diagnosticKeepaliveTip)
+            if (state.diagnosticReport.isNotEmpty()) {
+                // The core emits "FreeFCC FCC diagnostic"; the DronePeak layer
+                // rebrands it here (render, clipboard, share), never in the core.
+                val report = TextCatalog.diagnosticReport(state.diagnosticReport)
+                HorizontalDivider(color = Line)
+                // Monospace and scrollable on both axes: the per-frame table is
+                // wider than the card on the RC 2 panel.
+                Box(Modifier.fillMaxWidth().heightIn(max = 360.dp)
+                    .horizontalScroll(rememberScrollState()).verticalScroll(rememberScrollState())) {
+                    Text(report, color = Ink, fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp, lineHeight = 14.sp, softWrap = false)
+                }
+                Action(ui.copyReport, Icons.Rounded.ContentCopy, Link, true,
+                    Modifier.fillMaxWidth(), outlined = true) {
+                    clipboard.setText(AnnotatedString(report))
+                    Toast.makeText(context, ui.reportCopied, Toast.LENGTH_SHORT).show()
+                }
+                Action(ui.shareReport, Icons.Rounded.Share, Link, true,
+                    Modifier.fillMaxWidth(), outlined = true) {
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, ui.diagnosticShareSubject)
+                        putExtra(Intent.EXTRA_TEXT, report)
+                    }
+                    runCatching { context.startActivity(Intent.createChooser(send, ui.shareReport)) }
+                        .onFailure {
+                            Toast.makeText(context, ui.shareUnavailable, Toast.LENGTH_SHORT).show()
+                        }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LogPage(state: AppState, language: AppLanguage) {
+    val ui = TextCatalog.ui(language)
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         PageTitle(ui.activityLog, ui.logSubtitle)
         Spacer(Modifier.height(16.dp))
@@ -889,7 +988,7 @@ private fun LogPage(state: AppState) {
             LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(0.dp)) {
                 items(state.logMessages) { entry ->
                     Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
-                        Text(TextCatalog.operationMessage(entry, state.language), color = Ink,
+                        Text(TextCatalog.operationMessage(entry, language), color = Ink,
                             fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 19.sp)
                         Spacer(Modifier.height(12.dp))
                         HorizontalDivider(color = Line)
@@ -901,8 +1000,8 @@ private fun LogPage(state: AppState) {
 }
 
 @Composable
-private fun UpdatePage(state: AppState, viewModel: ControllerActions) {
-    val ui = TextCatalog.ui(state.language)
+private fun UpdatePage(state: AppState, language: AppLanguage, viewModel: ControllerActions) {
+    val ui = TextCatalog.ui(language)
     ScrollPage(ui.updates, ui.updateSubtitle) {
         CardShell(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -927,33 +1026,28 @@ private fun UpdatePage(state: AppState, viewModel: ControllerActions) {
                         Readout(ui.latest, info.version)
                         Readout(ui.released, info.publishedAt.take(10))
                         if (info.apkSize > 0) Readout(ui.size, "%.1f MB".format(info.apkSize / 1048576.0))
-                        if (state.isDownloadingUpdate) {
-                            LinearProgressIndicator(progress = { state.updateDownloadProgress.coerceIn(0f, 1f) },
-                                color = Link, trackColor = Raised, modifier = Modifier.fillMaxWidth())
-                            Note(ui.downloadingDronePeakUpdate)
-                            if (state.updateStage == UpdateStage.DOWNLOADING) {
-                                Action(ui.cancelDownload, Icons.Rounded.Close, Danger, true,
-                                    Modifier.fillMaxWidth(), outlined = true) { viewModel.cancelUpdateDownload() }
+                        // Upstream v1.6.3 update flow: download, install, download again.
+                        // Cancellation and staging stages belong to the old DronePeak
+                        // DownloadManager flow, which the core flow replaced.
+                        when {
+                            state.isDownloadingUpdate -> {
+                                LinearProgressIndicator(progress = { state.updateDownloadProgress.coerceIn(0f, 1f) },
+                                    color = Link, trackColor = Raised, modifier = Modifier.fillMaxWidth())
+                                // Reason line for the disabled Check Again below.
+                                Note(ui.downloadingDronePeakUpdate)
                             }
-                        } else if (state.isUpdateDownloaded) {
-                            val installing = state.updateStage in setOf(UpdateStage.VERIFYING,
-                                UpdateStage.PREPARING_INSTALL, UpdateStage.WAITING_FOR_ANDROID)
-                            Action(if (state.updateStage == UpdateStage.NEEDS_INSTALL_PERMISSION) ui.openInstallSettings
-                                else ui.installDronePeakUpdate, Icons.Rounded.InstallMobile, Link, !installing,
-                                Modifier.fillMaxWidth()) { viewModel.installUpdate() }
-                            Action(ui.redownload, Icons.Rounded.Refresh, Link, !installing,
-                                Modifier.fillMaxWidth(), outlined = true) { viewModel.reDownloadUpdate() }
-                        } else if (state.updateAvailable && info.downloadUrl.isNotBlank()) {
-                            Action(ui.downloadDronePeakUpdate, Icons.Rounded.Download, Link, true,
-                                Modifier.fillMaxWidth()) { viewModel.downloadUpdate() }
+                            state.isUpdateDownloaded -> {
+                                Note(ui.updateReadyToInstall)
+                                Action(ui.installDronePeakUpdate, Icons.Rounded.InstallMobile, Link, true,
+                                    Modifier.fillMaxWidth()) { viewModel.installUpdate() }
+                                Action(ui.redownload, Icons.Rounded.Refresh, Link, true,
+                                    Modifier.fillMaxWidth(), outlined = true) { viewModel.reDownloadUpdate() }
+                            }
+                            state.updateAvailable && info.downloadUrl.isNotBlank() -> {
+                                Action(ui.downloadDronePeakUpdate, Icons.Rounded.Download, Link, true,
+                                    Modifier.fillMaxWidth()) { viewModel.downloadUpdate() }
+                            }
                         }
-                        if (state.profileUpdateMessage.isNotEmpty()) Note(state.profileUpdateMessage)
-                        if (state.updateStage == UpdateStage.FAILED && !state.isDownloadingUpdate && !state.isUpdateDownloaded) {
-                            Action(ui.redownload, Icons.Rounded.Refresh, Link, true,
-                                Modifier.fillMaxWidth(), outlined = true) { viewModel.reDownloadUpdate() }
-                        }
-                        Action(ui.applyProfileUpdate, Icons.Rounded.Sync, Link, !state.isDownloadingUpdate,
-                            Modifier.fillMaxWidth(), outlined = true) { viewModel.downloadProfileUpdate() }
                         Action(ui.checkAgain, Icons.Rounded.Refresh, Link, !state.isDownloadingUpdate,
                             Modifier.fillMaxWidth(), outlined = true) { viewModel.checkForUpdates(force = true) }
                     }
@@ -965,17 +1059,6 @@ private fun UpdatePage(state: AppState, viewModel: ControllerActions) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     MicroLabel(ui.changelog)
                     Note(info.changelog.ifEmpty { ui.noChangelog })
-                }
-            }
-        }
-        if (state.updateDiagnosticSummary.isNotEmpty() || state.updateDiagnosticDetails.isNotEmpty()) {
-            CardShell(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    MicroLabel(ui.updateDiagnostics)
-                    Text(state.updateDiagnosticSummary, color = if (state.updateDiagnosticFailure) Danger else Muted,
-                        fontSize = 12.sp)
-                    Text(state.updateDiagnosticDetails, color = Muted, fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp, lineHeight = 16.sp)
                 }
             }
         }

@@ -1,25 +1,36 @@
 package com.dronepeak.app
 
 import android.content.Context
-import android.app.DownloadManager
-import android.net.Uri
 import android.util.Log
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 
+/**
+ * Checks for app updates by querying the GitHub Releases API of the
+ * DronePeak release repository ([BuildConfig.DRONEPEAK_REPO]).
+ *
+ * GitHub API endpoint:
+ *   GET https://api.github.com/repos/<DRONEPEAK_REPO>/releases/latest
+ *
+ * Returns JSON with tag_name, name, body (changelog), and assets[] (download URLs).
+ *
+ * The download flow:
+ *   1. Download the APK to app cache dir
+ *   2. Verify the SHA-256 digest against the GitHub asset digest
+ *   3. Return the file path — the ViewModel opens an install Intent
+ */
 data class UpdateInfo(
-    val version: String,
-    val title: String,
-    val changelog: String,
-    val downloadUrl: String,
-    val apkSize: Long,
-    val publishedAt: String,
-    val sha256: String?
+    val version: String,       // e.g. "1.4"
+    val title: String,         // e.g. "v1.4 — Altitude Unlock"
+    val changelog: String,    // release body (markdown)
+    val downloadUrl: String,  // direct APK URL
+    val apkSize: Long,        // bytes
+    val publishedAt: String,  // ISO date
+    val sha256: String?       // expected hex digest from GitHub, or null if absent
 ) {
     fun isNewerThan(currentVersion: String): Boolean {
         val cur = parseVersion(currentVersion)
@@ -33,51 +44,89 @@ data class UpdateInfo(
         return false
     }
 
-    private fun parseVersion(v: String): List<Int> =
-        Regex("\\d+").findAll(v.removePrefix("v")).map { it.value.toInt() }.toList()
+    companion object {
+        /**
+         * "v1.6.1" / "V1.6.1" / "1.6.1" -> [1, 6, 1]. Each segment counts by
+         * its leading digits, so "1.7.0-rc1" -> [1, 7, 0] instead of silently
+         * dropping the last segment and comparing as 1.7.
+         */
+        internal fun parseVersion(v: String): List<Int> =
+            v.trim().removePrefix("v").removePrefix("V").split(".").map { seg ->
+                seg.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+            }
+    }
 }
 
-data class ProfileUpdateResult(
-    val success: Boolean,
-    val version: String,
-    val updatedCount: Int,
-    val message: String
-)
-
-enum class DownloadState {
-    NONE,
-    DOWNLOADING,
-    READY,
-    FAILED
+/**
+ * True if [header] starts with the ZIP local-file-header signature
+ * `PK\x03\x04` — the first bytes of every APK (an APK is a ZIP archive).
+ * Anything else (an HTML error page, a truncated file, an empty file)
+ * is not a valid APK and must be refused.
+ */
+internal fun hasApkZipSignature(header: ByteArray): Boolean {
+    if (header.size < 4) return false
+    return header[0] == 0x50.toByte() &&
+        header[1] == 0x4B.toByte() &&
+        header[2] == 0x03.toByte() &&
+        header[3] == 0x04.toByte()
 }
 
-data class DownloadSnapshot(
-    val state: DownloadState,
-    val progress: Float = 0f,
-    val file: File? = null,
-    val message: String = ""
-)
+/**
+ * Size gate for a downloaded update.
+ *
+ * Rules:
+ *  - Every known expected size must equal the number of bytes actually
+ *    written. The known sizes are `contentLength` (HTTP response header)
+ *    and `apkSize` (release metadata), each counted only when > 0
+ *    (`contentLength` is -1 when the server sent no length). Any
+ *    disagreement means the download was truncated or the file changed
+ *    underneath us — refuse it.
+ *  - When the server provided no SHA-256 digest there is no digest to
+ *    verify against, so the download is accepted only if the byte count
+ *    exactly matches the release-metadata size (`apkSize > 0`). A
+ *    matching Content-Length alone is not enough: it is the same
+ *    server's claim about the same response, not an independent
+ *    cross-check.
+ */
+internal fun sizesAcceptable(
+    downloadedBytes: Long,
+    contentLength: Long,
+    apkSize: Long,
+    hasSha256: Boolean,
+): Boolean {
+    val knownSizes = listOf(contentLength, apkSize).filter { it > 0 }
+    if (knownSizes.any { it != downloadedBytes }) return false
+    if (!hasSha256) {
+        return apkSize > 0 && downloadedBytes == apkSize
+    }
+    return true
+}
 
 object UpdateChecker {
 
-    private const val UPSTREAM_REPO = "doesthings/FreeFCC"
-    private const val UPSTREAM_RAW_BASE = "https://raw.githubusercontent.com/$UPSTREAM_REPO"
+    /** Why the last [fetchLatest] / [downloadApk] call failed, for the activity log. */
+    @Volatile
+    var lastError: String = ""
+        private set
+
+    /**
+     * Release assets are named `DronePeak-<tag>.apk` by release.yml; any
+     * other .apk asset is a fallback for older releases.
+     */
+    private const val PREFERRED_ASSET_PREFIX = "DronePeak-"
+
     private val apiUrl: String
         get() = "https://api.github.com/repos/${BuildConfig.DRONEPEAK_REPO}/releases/latest"
-    private val PROFILE_FILES = listOf(
-        "fcc.json",
-        "fcc_keepalive.json",
-        "ce_restore.json",
-        "device_info.json",
-        "led_on.json",
-        "led_off.json",
-        "4g.json"
-    )
 
+    /**
+     * Fetches the latest release info from GitHub.
+     * Returns null on any error (network, parse, etc).
+     */
     fun fetchLatest(): UpdateInfo? {
         var conn: HttpURLConnection? = null
         if (BuildConfig.DRONEPEAK_REPO.startsWith("YOUR_GITHUB_USERNAME/")) {
             Log.w("DronePeak-Update", "DronePeak release repo is not configured")
+            lastError = "the DronePeak release repository is not configured in this build"
             return null
         }
         return try {
@@ -89,7 +138,15 @@ object UpdateChecker {
                 setRequestProperty("User-Agent", "DronePeak-App")
             }
 
-            if (conn.responseCode != 200) return null
+            val code = conn.responseCode
+            if (code != 200) {
+                lastError = when (code) {
+                    403, 429 -> "GitHub rate limit reached (HTTP $code) — try again later"
+                    404 -> "no published release found (HTTP 404)"
+                    else -> "GitHub answered HTTP $code"
+                }
+                return null
+            }
 
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             val json = JSONObject(body)
@@ -99,22 +156,29 @@ object UpdateChecker {
             val changelog = json.optString("body", "").trim()
             val publishedAt = json.optString("published_at", "")
 
+            // Prefer the DronePeak CI asset; fall back to the first .apk
+            // asset for older releases.
             val assets = json.optJSONArray("assets")
-            var apkUrl = ""
-            var apkSize = 0L
-            var sha256: String? = null
-            if (assets != null) {
-                for (i in 0 until assets.length()) {
-                    val asset = assets.getJSONObject(i)
-                    val nameField = asset.optString("name", "")
-                    if (nameField.endsWith(".apk", ignoreCase = true)) {
-                        apkUrl = asset.optString("browser_download_url", "")
-                        apkSize = asset.optLong("size", 0)
-                        sha256 = asset.optString("digest", "").removePrefix("sha256:").ifEmpty { null }
-                        break
-                    }
-                }
+            if (assets == null) {
+                lastError = "the latest release has no files attached yet"
+                return null
             }
+            val apkAssets = (0 until assets.length()).map { assets.getJSONObject(it) }
+                .filter { it.optString("name", "").endsWith(".apk", ignoreCase = true) }
+            val asset = apkAssets.firstOrNull { it.optString("name", "").startsWith(PREFERRED_ASSET_PREFIX) }
+                ?: apkAssets.firstOrNull()
+            if (asset == null) {
+                lastError = "the latest release has no APK attached yet"
+                return null
+            }
+            val apkUrl = asset.optString("browser_download_url", "").ifEmpty {
+                lastError = "the release APK has no download URL"
+                return null
+            }
+            val apkSize = asset.optLong("size", 0)
+            // GitHub returns "sha256:<hex>" in the digest field.
+            val sha256 = asset.optString("digest", "").removePrefix("sha256:").ifEmpty { null }
+            lastError = ""
 
             UpdateInfo(
                 version = tagName,
@@ -127,219 +191,114 @@ object UpdateChecker {
             )
         } catch (e: Exception) {
             Log.w("DronePeak-Update", "fetchLatest failed: ${e.javaClass.simpleName}: ${e.message}")
+            lastError = networkReason(e)
             null
         } finally {
             conn?.disconnect()
         }
     }
 
-    fun downloadProfiles(
-        context: Context,
-        info: UpdateInfo,
-        onProgress: (Float) -> Unit
-    ): ProfileUpdateResult {
-        val version = info.version.ifBlank { "main" }.substringBefore("-dp.")
-        val refs = listOf("v$version", version, "main").distinct()
-        val tmpDir = File(context.cacheDir, "upstream_profiles_tmp").apply {
-            deleteRecursively()
-            mkdirs()
-        }
-        val destDir = File(context.filesDir, "upstream_profiles").apply { mkdirs() }
-        val manifestFiles = JSONArray()
-
+    /**
+     * Downloads the APK file to the app cache directory.
+     * Calls onProgress with bytes downloaded / total bytes.
+     * Verifies the SHA-256 digest if the GitHub release provided one, checks
+     * the byte count against every known expected size, and requires the
+     * ZIP signature (PK\x03\x04) at the start of the file.
+     * Returns the downloaded file, or null on any failure (hash or size
+     * mismatch, missing signature, ...) — refused files are deleted.
+     */
+    fun downloadApk(context: Context, info: UpdateInfo, onProgress: (Float) -> Unit): File? {
+        var conn: HttpURLConnection? = null
         return try {
-            PROFILE_FILES.forEachIndexed { index, fileName ->
-                val json = fetchProfileFromRefs(refs, fileName)
-                    ?: return ProfileUpdateResult(false, version, index, "missing:$fileName")
-                validateProfileJson(fileName, json)
-                val bytes = json.toByteArray(Charsets.UTF_8)
-                val sha256 = sha256(bytes)
-                File(tmpDir, fileName).writeBytes(bytes)
-                manifestFiles.put(JSONObject().apply {
-                    put("name", fileName)
-                    put("sha256", sha256)
-                    put("bytes", bytes.size)
-                })
-                onProgress((index + 1).toFloat() / PROFILE_FILES.size)
+            conn = (URL(info.downloadUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10000
+                readTimeout = 30000
+                setRequestProperty("User-Agent", "DronePeak-App")
             }
 
-            PROFILE_FILES.forEach { fileName ->
-                val tmpFile = File(tmpDir, fileName)
-                val finalTmp = File(destDir, "$fileName.tmp")
-                val finalFile = File(destDir, fileName)
-                tmpFile.copyTo(finalTmp, overwrite = true)
-                if (!finalTmp.renameTo(finalFile)) {
-                    finalTmp.copyTo(finalFile, overwrite = true)
-                    finalTmp.delete()
-                }
-            }
-
-            val manifest = JSONObject().apply {
-                put("source", UPSTREAM_REPO)
-                put("version", version)
-                put("updated_at", System.currentTimeMillis())
-                put("files", manifestFiles)
-            }
-            File(destDir, "profiles_manifest.json").writeText(manifest.toString(2))
-
-            ProfileUpdateResult(true, version, PROFILE_FILES.size, "ok")
-        } catch (e: Exception) {
-            Log.w("DronePeak-Update", "downloadProfiles failed: ${e.javaClass.simpleName}: ${e.message}")
-            ProfileUpdateResult(false, version, 0, e.message ?: e.javaClass.simpleName)
-        } finally {
-            runCatching { tmpDir.deleteRecursively() }
-        }
-    }
-
-    fun startApkDownload(
-        context: Context,
-        info: UpdateInfo
-    ): Pair<Long, File>? {
-        if (info.downloadUrl.isBlank()) return null
-
-        return try {
-            val updatesDir = File(context.getExternalFilesDir(null), "updates").apply { mkdirs() }
-            val ts = System.currentTimeMillis()
-            val apkFile = File(updatesDir, "DronePeak-FCC-${info.version}-$ts.apk")
-            // DownloadManager intentionally refuses to overwrite existing files.
-            // This is a versioned app-private artifact, so a stale incomplete copy is safe to remove.
-            if (apkFile.exists() && !apkFile.delete()) {
-                Log.w("DronePeak-Update", "Could not replace stale APK: ${apkFile.name}")
+            if (conn.responseCode != 200) {
+                lastError = "download failed: HTTP ${conn.responseCode}"
                 return null
             }
 
-            // Append dummy query parameter to bust DownloadManager URL cache
-            val request = DownloadManager.Request(Uri.parse(info.downloadUrl + "?t=$ts"))
-                .setTitle("DronePeak-FCC")
-                .setDescription("v${info.version} indiriliyor")
-                .setMimeType(APK_MIME_TYPE)
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setAllowedOverMetered(true)
-                .setAllowedOverRoaming(false)
-                .setDestinationInExternalFilesDir(context, null, "updates/${apkFile.name}")
-            val manager = context.getSystemService(DownloadManager::class.java)
-            val id = manager.enqueue(request)
-            Log.i("DronePeak-Update", "DownloadManager enqueue id=$id version=${info.version}")
-            id to apkFile
-        } catch (e: Exception) {
-            Log.w("DronePeak-Update", "startApkDownload failed: ${e.javaClass.simpleName}: ${e.message}")
-            null
-        }
-    }
+            val contentLength = conn.contentLengthLong // -1 when the server sent no length
+            // Without a Content-Length, use the release-metadata size so the
+            // progress bar does not jump straight to 100 %.
+            val totalBytes = listOf(contentLength, info.apkSize).firstOrNull { it > 0 } ?: 1L
+            val outputDir = File(context.cacheDir, "updates").apply { mkdirs() }
+            val outputFile = File(outputDir, "dronepeak_update.apk")
+            val md = info.sha256?.let { MessageDigest.getInstance("SHA-256") }
 
-    fun queryApkDownload(context: Context, downloadId: Long, apkFile: File?): DownloadSnapshot {
-        if (downloadId <= 0L) return DownloadSnapshot(DownloadState.NONE)
-        val manager = context.getSystemService(DownloadManager::class.java)
-        return try {
-            manager.query(DownloadManager.Query().setFilterById(downloadId)).use { cursor ->
-                if (!cursor.moveToFirst()) {
-                    return DownloadSnapshot(DownloadState.FAILED, message = "download_not_found")
-                }
-                val status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-                val reason = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
-                val soFar = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
-                val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
-                when (status) {
-                    DownloadManager.STATUS_SUCCESSFUL -> {
-                        if (apkFile?.isFile == true && apkFile.length() > 0L) {
-                            DownloadSnapshot(DownloadState.READY, 1f, apkFile)
-                        } else {
-                            DownloadSnapshot(DownloadState.FAILED, message = "download_file_missing")
-                        }
+            var downloaded = 0L
+            FileOutputStream(outputFile).use { fos ->
+                conn.inputStream.use { input ->
+                    val buffer = ByteArray(8192)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        fos.write(buffer, 0, read)
+                        md?.update(buffer, 0, read)
+                        downloaded += read
+                        onProgress((downloaded.toFloat() / totalBytes).coerceIn(0f, 1f))
                     }
-                    DownloadManager.STATUS_FAILED -> DownloadSnapshot(
-                        DownloadState.FAILED,
-                        message = "download_failed_$reason"
-                    )
-                    else -> DownloadSnapshot(
-                        DownloadState.DOWNLOADING,
-                        progress = if (total > 0L) (soFar.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f,
-                        message = "download_status_$status"
-                    )
                 }
             }
+
+            // Verify the digest if GitHub provided one. A mismatch means the
+            // file was tampered with, the connection was MITM'd, or the
+            // release changed underneath us — refuse to install in all cases.
+            if (md != null) {
+                val actual = md.digest().joinToString("") { "%02x".format(it) }
+                if (!actual.equals(info.sha256, ignoreCase = true)) {
+                    lastError = "the downloaded file does not match the release checksum — download again"
+                    outputFile.delete()
+                    return null
+                }
+            }
+            // Size and format gates: refuse truncated downloads and anything
+            // that is not a ZIP/APK (e.g. an HTML error page saved as .apk).
+            // See sizesAcceptable() for the exact rules, including the
+            // no-SHA-256 rule.
+            if (!sizesAcceptable(downloaded, contentLength, info.apkSize, info.sha256 != null)) {
+                Log.w("DronePeak-Update", "downloadApk refused: size mismatch (downloaded=$downloaded, contentLength=$contentLength, apkSize=${info.apkSize}, hasSha256=${info.sha256 != null})")
+                lastError = "the download was incomplete ($downloaded of ${maxOf(contentLength, info.apkSize)} bytes) — download again"
+                outputFile.delete()
+                return null
+            }
+            val header = ByteArray(4)
+            var headerLen = 0
+            outputFile.inputStream().use { ins ->
+                while (headerLen < header.size) {
+                    val n = ins.read(header, headerLen, header.size - headerLen)
+                    if (n <= 0) break
+                    headerLen += n
+                }
+            }
+            if (!hasApkZipSignature(header.copyOf(headerLen))) {
+                Log.w("DronePeak-Update", "downloadApk refused: not a ZIP/APK signature")
+                lastError = "the server did not return an APK (a captive portal or proxy page?)"
+                outputFile.delete()
+                return null
+            }
+
+            lastError = ""
+            outputFile
         } catch (e: Exception) {
-            Log.w("DronePeak-Update", "queryApkDownload failed: ${e.javaClass.simpleName}: ${e.message}")
-            DownloadSnapshot(DownloadState.FAILED, message = "download_query_failed")
-        }
-    }
-
-    fun cancelApkDownload(context: Context, downloadId: Long) {
-        if (downloadId <= 0L) return
-        runCatching {
-            context.getSystemService(DownloadManager::class.java).remove(downloadId)
-            Log.i("DronePeak-Update", "DownloadManager removed id=$downloadId")
-        }.onFailure {
-            Log.w("DronePeak-Update", "cancelApkDownload failed: ${it.javaClass.simpleName}: ${it.message}")
-        }
-    }
-
-    fun sha256(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        FileInputStream(file).use { input ->
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                digest.update(buffer, 0, read)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    private fun fetchProfileFromRefs(refs: List<String>, fileName: String): String? {
-        for (ref in refs) {
-            val url = "$UPSTREAM_RAW_BASE/$ref/app/src/main/assets/profiles/$fileName"
-            fetchText(url)?.let { return it }
-        }
-        return null
-    }
-
-    private fun fetchText(url: String): String? {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 8000
-                readTimeout = 12000
-                setRequestProperty("User-Agent", "DronePeak-App")
-            }
-            if (conn.responseCode != 200) return null
-            conn.inputStream.bufferedReader().use { it.readText() }
-        } catch (_: Exception) {
+            Log.w("DronePeak-Update", "downloadApk failed: ${e.javaClass.simpleName}: ${e.message}")
+            lastError = networkReason(e)
+            try { File(context.cacheDir, "updates/dronepeak_update.apk").delete() } catch (_: Exception) {}
             null
         } finally {
             conn?.disconnect()
         }
     }
 
-    private fun validateProfileJson(fileName: String, json: String) {
-        require(json.length in 2..524_288) { "invalid profile size: $fileName" }
-        val obj = JSONObject(json)
-        require(obj.has("name")) { "missing name: $fileName" }
-        require(obj.has("sender")) { "missing sender: $fileName" }
-        require(obj.has("cmd_type")) { "missing cmd_type: $fileName" }
-        require(obj.has("rounds")) { "missing rounds: $fileName" }
-        if (fileName == "4g.json") {
-            require(obj.has("frame_count")) { "missing frame_count: $fileName" }
-            require(obj.has("cmd_set")) { "missing cmd_set: $fileName" }
-            require(obj.has("cmd_id_start")) { "missing cmd_id_start: $fileName" }
-            require(obj.has("dst")) { "missing dst: $fileName" }
-            require(obj.has("payload_prefix_hex")) { "missing payload_prefix_hex: $fileName" }
-        } else {
-            val frames = obj.getJSONArray("frames")
-            require(frames.length() > 0) { "empty frames: $fileName" }
-            for (i in 0 until frames.length()) {
-                val frame = frames.getJSONObject(i)
-                require(frame.has("s") && frame.has("i") && frame.has("d")) { "invalid frame $i: $fileName" }
-            }
-        }
+    private fun networkReason(e: Exception): String = when (e) {
+        is java.net.UnknownHostException -> "no internet connection (could not resolve GitHub)"
+        is java.net.SocketTimeoutException -> "the connection timed out"
+        is javax.net.ssl.SSLException -> "secure connection failed (check the controller's date and time)"
+        is java.io.IOException -> "network error: ${e.message ?: e.javaClass.simpleName}"
+        else -> "${e.javaClass.simpleName}: ${e.message}"
     }
-
-    private fun sha256(bytes: ByteArray): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        return md.digest(bytes).joinToString("") { "%02x".format(it) }
-    }
-
-    const val APK_MIME_TYPE = "application/vnd.android.package-archive"
 }

@@ -2,47 +2,33 @@ package com.dronepeak.app
 
 import android.app.Application
 import android.content.Context
-import android.content.pm.PackageManager
 import android.os.Build
-import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
-import java.io.File
-import java.security.MessageDigest
 import java.util.Date
 import java.util.Locale
 
-/** DronePeak installer stages; independent of the upstream hardware operations. */
-enum class UpdateStage {
-    NONE,
-    DOWNLOADING,
-    VERIFYING,
-    PREPARING_INSTALL,
-    READY,
-    NEEDS_INSTALL_PERMISSION,
-    WAITING_FOR_ANDROID,
-    COMPLETED,
-    FAILED
-}
-
-/** Immutable upstream UI state, extended only for language and the DronePeak updater. */
+/**
+ * Immutable UI state for the entire app.
+ *
+ * The ViewModel updates this via copy() and the Compose layer observes it
+ * with collectAsStateWithLifecycle(). Every field here represents something
+ * the UI needs to render.
+ */
 data class AppState(
-    val isActivated: Boolean = false,
-    val activationFailed: Boolean = false,
-    val language: AppLanguage = AppLanguage.TR,
     val status: String = "idle",
     val message: String = "",
     val isConnected: Boolean = false,
     val isFccEnabled: Boolean = false,
-    val is4gBusy: Boolean = false,
-    val fourGMessage: String = "",
     val isBusy: Boolean = false,
     val isHardwareBusy: Boolean = false,
     val busyProgress: Float = 0f,
@@ -62,45 +48,22 @@ data class AppState(
     val isDownloadingUpdate: Boolean = false,
     val updateDownloadProgress: Float = 0f,
     val isUpdateDownloaded: Boolean = false,
-    val profileUpdateMessage: String = "",
-    val updateStage: UpdateStage = UpdateStage.NONE,
-    val updateDiagnosticSummary: String = "",
-    val updateDiagnosticDetails: String = "",
-    val updateDiagnosticFailure: Boolean = false,
     val updateAvailable: Boolean = false,
     val updateChecked: Boolean = false,
     // Keepalive state
-    val isKeepaliveRunning: Boolean = false
+    val isKeepaliveRunning: Boolean = false,
+    // ACK summary of the last FCC apply, e.g. "ACKs: 40 ok, 2 rejected, ..."
+    val lastAckSummary: String = "",
+    // FCC diagnostic (per-frame ACK report, copyable for bug reports)
+    val isRunningDiagnostic: Boolean = false,
+    val diagnosticReport: String = "",
+    // Region result: what was written, over which path, and what the radio reported back
+    val fccOutcome: String = "",
+    val fccDetail: String = "",
+    val regionReadback: String = "",
+    val appliedVia: String = "",
+    val aircraftFirmware: String = ""
 )
-
-/**
- * Pure aircraft-serial resolution policy.
- *
- * Split out of [FccViewModel] so it can be unit-tested without an Android
- * Context, and so the priority order is stated in one place. It retains
- * FreeFCC's non-empty priority checks; manual entries are trimmed by the
- * ViewModel before storage.
- */
-internal object SerialResolution {
-
-    /**
-     * Highest-priority non-empty source wins, matching upstream FreeFCC.
-     * A manually-entered serial beats every detected value — the user typed
-     * it on purpose, so trust its format whatever it looks like.
-     */
-    fun pick(manual: String, session: String, cached: String): String =
-        manual.ifEmpty { session.ifEmpty { cached } }
-
-    /**
-     * Pulls a W[AM]xxx model code out of a serial when one is present.
-     *
-     * A full 1581… factory serial contains no model code, so null is the
-     * expected answer there — not a failure. Advisory only: the 4G dongle
-     * probe is the authoritative gate, never this value.
-     */
-    fun modelHint(serial: String): String? =
-        Regex("[wW][aAmM][0-9]{3}").find(serial)?.value?.lowercase()
-}
 
 /**
  * Manages all app state and business logic.
@@ -115,40 +78,27 @@ internal object SerialResolution {
 class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     companion object {
-        val APP_VERSION: String get() = BuildConfig.VERSION_NAME
+        const val APP_VERSION = "1.6.3"
 
         /**
-         * Aircraft model codes *hinted* to support the DJI Cellular Dongle 2 / 4G.
-         *
-         * This is ADVISORY ONLY — it is not a hard gate. Two reasons:
-         *  1. It cannot be applied reliably. probeSerial() usually returns the
-         *     full 1581… factory serial, which does not contain a W[AM]xxx model
-         *     code at all, so there is nothing here to match against.
-         *  2. The codes themselves are uncertain. Public sources disagree on what
-         *     wa233/wa234 map to, and DJI ships the Cellular Dongle 2 for the
-         *     Mini 4 Pro (wa140) with a mounting kit — contrary to the old
-         *     assumption that the Mini series has no cellular option.
-         *     Source: DJI Cellular Dongle 2 listed compatibility — Air 3,
-         *     Air 3S, Mini 4 Pro, Matrice 4T, Matrice 4E.
-         *
-         * The authoritative "can this aircraft do 4G" signal is
-         * DumlTransport.is4gDonglePresent(): if the /duss/mb/0x205 socket is
-         * connectable, a cellular module is attached. That is what actually
-         * gates activation. This set only lets us log a helpful note.
+         * How long a user action waits for a background keepalive write to
+         * finish before reporting "busy". A keepalive write holds the lock for
+         * about 100 ms, so this never blocks noticeably.
          */
-        private val MODELS_WITH_4G = setOf("wa341", "wa233", "wa234", "wm630", "wa140")
+        private const val USER_LOCK_WAIT_MS = 600L
+
+        /** Auto-FCC connection attempts, 2 s apart. */
+        private const val AUTO_CONNECT_ATTEMPTS = 10
+
+        /** How long the diagnostic waits for each frame's ACK. */
+        private const val DIAGNOSTIC_ACK_WINDOW_MS = 400
     }
 
     private val _state = MutableStateFlow(AppState())
     val state: StateFlow<AppState> = _state.asStateFlow()
 
     private val transport = DumlTransport()
-    private val prefs = app.getSharedPreferences("dronepeak", Context.MODE_PRIVATE)
-
-    private val updateDownloadIdKey = "update_download_id"
-    private val updateApkPathKey = "update_apk_path"
-    private val updateVersionKey = "update_version"
-    private val updateSha256Key = "update_sha256"
+    private val prefs = app.getSharedPreferences("freefcc", Context.MODE_PRIVATE)
 
     init {
         // MainActivity.onCreate() calls init() below on every Activity re-creation
@@ -163,10 +113,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         val manual = prefs.getString("manual_aircraft_sn", "").orEmpty()
         val cachedSerial = prefs.getString("aircraft_serial", "").orEmpty()
         val shown = if (manual.isNotEmpty()) manual else cachedSerial
-        update { copy(manualSerial = manual, aircraftSerial = shown,
-            language = AppLanguage.fromPref(prefs.getString("language", null))) }
-        restoreUpdateDiagnostics()
-        restorePendingUpdate()
+        update { copy(manualSerial = manual, aircraftSerial = shown) }
     }
 
     /**
@@ -187,32 +134,22 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     /** Claims the shared hardware lock for one operation. Returns false if another (including the keepalive service) is already running. */
-    private fun beginHardwareOp(): Boolean = HardwareLock.tryBegin()
+    private fun beginHardwareOp(): Boolean = HardwareLock.tryBeginWithin(USER_LOCK_WAIT_MS)
 
     /** Releases the shared hardware lock. Must run in a finally block covering every exit path. */
     private fun endHardwareOp() = HardwareLock.end()
 
-    fun setLanguage(language: AppLanguage) {
-        prefs.edit().putString("language", language.prefValue).apply()
-        update { copy(language = language) }
-        log(if (language == AppLanguage.TR) "Dil Türkçe olarak ayarlandı" else "Language set to English")
-    }
-
-    fun clearActivationError() { update { copy(activationFailed = false) } }
-
-    fun activate(code: String) {
-        val accepted = ActivationManager.activate(app, code)
-        update { copy(isActivated = accepted, activationFailed = !accepted) }
-        if (accepted) init()
-    }
+    /**
+     * One-time start-up. MainActivity calls this from every onCreate(), and an
+     * Activity is re-created on many config changes, so the guard matters:
+     * without it every re-creation re-ran auto-FCC (re-sending the FCC frames
+     * and re-launching DJI Fly, which shows up as the screen flashing).
+     */
+    private var initialized = false
 
     fun init() {
-        val activated = ActivationManager.isActivated(app)
-        update { copy(isActivated = activated) }
-        if (!activated) {
-            prefs.edit().putBoolean("keepalive_running", false).apply()
-            return
-        }
+        if (initialized) return
+        initialized = true
         val model = try { Build.DEVICE } catch (_: Exception) { "unknown" }
         val autoEnabled = prefs.getBoolean("auto_fcc", false)
         // Sync the keepalive toggle with the persistent flag so the UI is
@@ -228,12 +165,6 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         checkForUpdates()
     }
 
-    /** Refreshes persistent DownloadManager state when returning from Android Settings or installer. */
-    fun onAppResumed() {
-        restoreUpdateDiagnostics()
-        restorePendingUpdate()
-    }
-
     // --- Auto-FCC ---
 
     /**
@@ -242,7 +173,6 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * The setting is saved to SharedPreferences and persists across restarts.
      */
     fun toggleAutoFcc() {
-        if (!ActivationManager.isActivated(app)) return
         val newValue = !_state.value.autoFcc
         prefs.edit().putBoolean("auto_fcc", newValue).apply()
         update { copy(autoFcc = newValue) }
@@ -255,19 +185,31 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * service, and launches DJI Fly.
      */
     private fun autoConnectAndApply() {
-        if (!ActivationManager.isActivated(app)) return
-        if (!beginHardwareOp()) {
-            log("Auto-FCC skipped — another hardware operation is already running")
-            return
-        }
         runOnIO {
+            // Wait briefly for an in-flight keepalive write rather than
+            // aborting, which would make auto-FCC flaky on relaunch.
+            if (!HardwareLock.tryBeginWithin(2500)) {
+                log("Auto-FCC skipped — another hardware operation is already running")
+                return@runOnIO
+            }
             try {
                 // Wait a moment for the UI to render
                 delay(1000)
 
                 // Try to connect — scans all known ports
                 update { copy(status = "connecting", message = "Auto-connecting...") }
-                if (!transport.connect()) {
+                // Right after the controller boots, DJI's local services can
+                // take a few seconds to come up; retry instead of giving up on
+                // the first miss (about 20 s in total).
+                var found = transport.connect()
+                var attempt = 1
+                while (!found && attempt < AUTO_CONNECT_ATTEMPTS) {
+                    update { copy(message = "Waiting for the controller... ($attempt/$AUTO_CONNECT_ATTEMPTS)") }
+                    delay(2000)
+                    found = transport.connect()
+                    attempt++
+                }
+                if (!found) {
                     log("Auto-FCC: controller not found — is the drone powered on?")
                     update { copy(status = "disconnected", message = "Controller not found. Auto-FCC will retry when you tap Connect.") }
                     return@runOnIO
@@ -297,38 +239,17 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 update { copy(status = "applying", isBusy = true, busyProgress = 0f, message = "Applying FCC mode...") }
                 log("Auto-FCC: applying FCC mode...")
 
-                val profile = Profiles.load(app, "fcc.json")
-                val success = transport.sendFrames(
-                    frames = profile.frames,
-                    rounds = profile.rounds,
-                    interFrameDelayMs = profile.interFrameDelay,
-                    interRoundDelayMs = profile.interRoundDelay,
-                    readWindowMs = profile.readWindowMs,
-                    port = profile.port
-                ) { progress -> update { copy(busyProgress = progress) } }
+                val result = applyRegion(Region.FCC)
+                publishApplyResult(result)
 
-                if (success) {
-                    update {
-                        copy(
-                            status = "fcc_enabled",
-                            message = "FCC enabled. Starting keepalive...",
-                            isFccEnabled = true,
-                            isBusy = false,
-                            busyProgress = 1f,
-                            isConnected = true
-                        )
-                    }
-                    log("Auto-FCC: FCC mode enabled")
-
-                    // Auto-start keepalive
+                if (result.verdict.outcome != ApplyOutcome.FAILED) {
                     delay(500)
                     update { copy(isKeepaliveRunning = true) }
                     FccKeepaliveService.start(app)
-                    log("Auto-FCC: keepalive started (re-applying every 2s)")
+                    log("Auto-FCC: keepalive started")
 
-                    // Auto-launch DJI Fly
                     delay(500)
-                    update { copy(message = "FCC active. Launching DJI Fly...") }
+                    update { copy(message = "FCC set. Launching DJI Fly...") }
                     log("Auto-FCC: launching DJI Fly")
                     launchDjiFly()
                 } else {
@@ -342,6 +263,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     }
                     log("Auto-FCC: apply failed — try manually")
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log("Auto-FCC error: ${e.message}")
                 update { copy(status = "disconnected", message = "Auto-FCC error: ${e.message}", isBusy = false, busyProgress = 0f) }
@@ -358,7 +281,6 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * Probes for the aircraft serial number after connecting.
      */
     fun connect() {
-        if (!ActivationManager.isActivated(app)) return
         if (!beginHardwareOp()) {
             log("Hardware busy — please wait for the current operation to finish.")
             return
@@ -374,16 +296,30 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     if (detectedPort > 0) {
                         log("DUML port detected: $detectedPort")
                     }
+                    // Fast passive probe only at connect; the full probe runs on
+                    // demand (Read Serial, Info) so Connect stays quick.
                     val serial = transport.probeSerial(1500)
                     if (serial.isNotEmpty()) {
                         prefs.edit().putString("aircraft_serial", serial).apply()
                     }
+                    val manualSerial = prefs.getString("manual_aircraft_sn", "").orEmpty()
+                    val cachedSerial = prefs.getString("aircraft_serial", "").orEmpty()
+                    val shownSerial = when {
+                        serial.isNotEmpty() -> serial
+                        manualSerial.isNotEmpty() -> manualSerial
+                        else -> cachedSerial
+                    }
                     update {
                         copy(
                             status = "connected",
-                            message = if (serial.isNotEmpty()) "Connected — $serial" else "Connected. Ready to apply FCC.",
+                            message = if (shownSerial.isNotEmpty()) {
+                                "Connected — $shownSerial" +
+                                    if (serial.isEmpty()) " (from previous session/manual entry)" else ""
+                            } else {
+                                "Connected. Ready to apply FCC."
+                            },
                             isConnected = true,
-                            aircraftSerial = serial
+                            aircraftSerial = shownSerial
                         )
                     }
                     if (serial.isNotEmpty()) log("Aircraft serial: $serial")
@@ -397,6 +333,17 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     }
                     log("Connection failed — is the drone powered on?")
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                update {
+                    copy(
+                        status = "disconnected",
+                        message = "Connection error: ${e.message}",
+                        isConnected = false
+                    )
+                }
+                log("Connect error: ${e.message}")
             } finally {
                 endHardwareOp()
             }
@@ -406,102 +353,116 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     // --- FCC ---
 
     /**
-     * Sends the 21-frame FCC unlock profile (2 rounds, 150ms between frames).
-     * The profile already runs 2 rounds internally for reliability.
+     * Switches the radio to FCC mode with the 21-frame FCC profile over the
+     * DUML proxy — the exact frames and timing v1.5.0–v1.5.5 used.
      */
     fun enableFcc() {
-        if (!ActivationManager.isActivated(app)) return
         if (!beginHardwareOp()) {
             log("Hardware busy — please wait for the current operation to finish.")
             return
         }
-        update { copy(status = "applying", isBusy = true, busyProgress = 0f, message = "Enabling FCC mode...") }
-        log("Enabling FCC mode...")
+        update { copy(status = "applying", isBusy = true, busyProgress = 0f, message = "Switching to FCC...") }
+        log("Switching region to FCC...")
 
         runOnIO {
             try {
-                val profile = Profiles.load(app, "fcc.json")
-                log("Loaded FCC profile: ${profile.frames.size} frames, ${profile.rounds} rounds")
-
-                val success = transport.sendFrames(
-                    frames = profile.frames,
-                    rounds = profile.rounds,
-                    interFrameDelayMs = profile.interFrameDelay,
-                    interRoundDelayMs = profile.interRoundDelay,
-                    readWindowMs = profile.readWindowMs,
-                    port = profile.port
-                ) { progress -> update { copy(busyProgress = progress) } }
-
-                if (success) {
-                    update {
-                        copy(
-                            status = "fcc_enabled",
-                            message = "FCC mode enabled",
-                            isFccEnabled = true,
-                            isBusy = false,
-                            busyProgress = 1f,
-                            isConnected = true
-                        )
-                    }
-                    log("FCC mode enabled — ${profile.frames.size} frames sent")
-                } else {
-                    update {
-                        copy(
-                            status = "connected",
-                            message = "FCC apply failed — RC link unreachable. Make sure the drone is on and linked.",
-                            isBusy = false,
-                            busyProgress = 0f
-                        )
-                    }
-                    log("FCC apply failed — writes failed")
+                val result = applyRegion(Region.FCC)
+                publishApplyResult(result)
+                // FCC only sticks while DJI Fly is running if the hold frames
+                // keep being sent. Start the keepalive right after a switch the
+                // controller accepted, exactly like Auto-FCC does.
+                if (result.verdict.outcome != ApplyOutcome.FAILED && !_state.value.isKeepaliveRunning) {
+                    update { copy(isKeepaliveRunning = true) }
+                    FccKeepaliveService.start(app)
+                    log("Keepalive started — re-applying the radio hold frames every 2 s")
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log("FCC apply error: ${e.message}")
-                update { copy(status = "connected", message = "FCC apply error: ${e.message}", isBusy = false, busyProgress = 0f) }
+                update { copy(status = "connected", message = "FCC apply error: ${e.message}", isBusy = false, busyProgress = 0f, fccOutcome = "failed") }
             } finally {
                 endHardwareOp()
             }
         }
     }
 
-    /** Sends the CE restore command: a single frame that resets to factory region. */
+    /** Restores the CE (Europe) region descriptor. */
     fun disableFcc() {
-        if (!ActivationManager.isActivated(app)) return
         if (!beginHardwareOp()) {
             log("Hardware busy — please wait for the current operation to finish.")
             return
         }
         // Stop keepalive first — otherwise it re-applies FCC 2 seconds after
         // we restore CE, undoing the user's intent.
-        if (_state.value.isKeepaliveRunning) {
-            stopKeepalive()
-        }
-        update { copy(status = "restoring", isBusy = true, busyProgress = 0f, message = "Restoring CE mode...") }
-        log("Restoring CE mode...")
+        if (_state.value.isKeepaliveRunning) stopKeepalive()
+        update { copy(status = "restoring", isBusy = true, busyProgress = 0f, message = "Restoring CE region...") }
+        log("Restoring CE region...")
 
         runOnIO {
             try {
-                val profile = Profiles.load(app, "ce_restore.json")
-                val success = transport.sendFrames(
-                    frames = profile.frames,
-                    rounds = profile.rounds,
-                    readWindowMs = profile.readWindowMs
-                )
-
-                if (success) {
-                    update { copy(status = "connected", message = "CE mode restored", isFccEnabled = false, isBusy = false) }
-                    log("CE mode restored")
-                } else {
-                    update { copy(status = "connected", message = "CE restore failed — RC link unreachable", isBusy = false) }
-                    log("CE restore failed")
-                }
+                val result = applyRegion(Region.CE)
+                publishApplyResult(result, restored = true)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log("CE restore error: ${e.message}")
-                update { copy(status = "connected", message = "CE restore error: ${e.message}", isBusy = false) }
+                update { copy(status = "connected", message = "CE restore error: ${e.message}", isBusy = false, fccOutcome = "failed") }
             } finally {
                 endHardwareOp()
             }
         }
+    }
+
+    /**
+     * One region switch plus a best-effort readback.
+     *
+     * FCC always sends the full FCC profile; CE sends the restore
+     * profile. Nothing is skipped based on a readback or firmware guess: the
+     * readback only upgrades the reported result to "verified".
+     */
+    private fun applyRegion(requested: Region): RegionApplier.Result {
+        val profileName = if (requested == Region.CE) "ce_restore.json" else "fcc.json"
+        val profile = Profiles.load(app, profileName)
+        log("Sending ${profile.frames.size} frames × ${profile.rounds} rounds ($profileName)")
+        val result = RegionApplier(transport).apply(profile, requested) { progress ->
+            update { copy(busyProgress = progress) }
+        }
+        update { copy(lastAckSummary = result.report.summary()) }
+        log("${result.report.summary()} — ${result.verdict.detail}")
+        result.readback?.let { log("Region readback: $it") }
+        return result
+    }
+
+    /** Publishes the final state for a region switch. */
+    private fun publishApplyResult(result: RegionApplier.Result, restored: Boolean = false) {
+        val outcome = result.verdict.outcome
+        val target = if (restored) "CE" else "FCC"
+        val message = when (outcome) {
+            ApplyOutcome.VERIFIED -> "$target mode active — ${result.verdict.detail}"
+            ApplyOutcome.SENT -> "$target frames sent — ${result.verdict.detail}"
+            ApplyOutcome.MISMATCH -> "$target frames sent, but ${result.verdict.detail}"
+            ApplyOutcome.FAILED -> "$target switch failed — ${result.verdict.detail}"
+        } + if (restored && outcome != ApplyOutcome.FAILED) {
+            ". If DJI Fly still shows FCC, restart the aircraft and the controller."
+        } else {
+            ""
+        }
+        update {
+            copy(
+                status = if (restored || outcome == ApplyOutcome.FAILED) "connected" else "fcc_enabled",
+                message = message,
+                isFccEnabled = !restored && outcome != ApplyOutcome.FAILED,
+                isBusy = false,
+                busyProgress = if (outcome == ApplyOutcome.FAILED) 0f else 1f,
+                isConnected = true,
+                fccOutcome = outcome.name.lowercase(),
+                fccDetail = result.verdict.detail,
+                regionReadback = result.readback.orEmpty(),
+                appliedVia = "DUML proxy"
+            )
+        }
+        log(message)
     }
 
     // --- FCC Keepalive ---
@@ -513,14 +474,13 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * lifecycle so it keeps working when the user switches to DJI Fly.
      */
     fun startKeepalive() {
-        if (!ActivationManager.isActivated(app)) return
         if (_state.value.isKeepaliveRunning) {
             log("Keepalive already running")
             return
         }
         update { copy(isKeepaliveRunning = true) }
         FccKeepaliveService.start(app)
-        log("Started FCC keepalive — re-applying every 2s to prevent CE reset")
+        log("Started FCC keepalive — re-applies the radio hold frames every ${FccKeepaliveService.TICK_MS / 1000}s")
     }
 
     /** Stops the keepalive foreground service. */
@@ -538,7 +498,6 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * background while DJI Fly runs.
      */
     fun launchDjiFly() {
-        if (!ActivationManager.isActivated(app)) return
         val pm = app.packageManager
         // Try the standard launch intent first
         var intent = pm.getLaunchIntentForPackage("dji.go.v5")
@@ -583,102 +542,6 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         log("DJI Fly not installed or cannot launch on this controller")
     }
 
-    // --- 4G ---
-
-    /**
-     * Sends the 128-frame 4G activation profile.
-     * The aircraft serial is embedded in each frame's payload at runtime.
-     * 4G frames are sent via Unix domain socket (/duss/mb/0x205), not TCP.
-     *
-     * The socket does not respond, so this can only confirm the frames were
-     * written — never confirm the aircraft actually activated 4G. There is
-     * no "off" action: no send-only command exists to reliably deactivate it.
-     *
-     * Guards (fail fast on the common failure modes, but do not over-block):
-     * 1. Aircraft serial must be present — it is embedded in every 4G payload.
-     *    We do not reject on a specific length: the probe may return either the
-     *    full 1581… factory serial or a short W[AM]xxx model code, and both are
-     *    valid inputs to the profile builder.
-     * 2. The 4G dongle must be present — this is the AUTHORITATIVE gate. If the
-     *    abstract socket `/duss/mb/0x205` is not connectable, no cellular module
-     *    is attached and no frame can succeed, so we stop before writing 128.
-     * 3. Model code is only an advisory note. A full 1581… serial carries no
-     *    model code to check, and the code list is not reliable enough to block
-     *    on (DJI ships the Cellular Dongle 2 for the Mini 4 Pro too). If the
-     *    dongle is attached, we proceed regardless of model.
-     */
-    fun send4gActivationFrames() {
-        if (!ActivationManager.isActivated(app)) return
-        if (!beginHardwareOp()) {
-            log("Hardware busy — please wait for the current operation to finish.")
-            return
-        }
-        update { copy(is4gBusy = true, busyProgress = 0f, fourGMessage = "") }
-        log("Sending 4G activation frames...")
-
-        runOnIO {
-            try {
-                val serial = getOrProbeSerial()
-
-                // Guard 1: we need *some* serial to embed in the payload.
-                if (serial.isEmpty()) {
-                    update {
-                        copy(is4gBusy = false, fourGMessage = "4G needs the aircraft connected. Power on the drone, link it, and tap Connect first.")
-                    }
-                    log("4G activation failed — no aircraft serial detected; power on the drone and tap Connect first")
-                    return@runOnIO
-                }
-
-                // Advisory only: pull a W[AM]xxx model code from anywhere in the
-                // serial (a full 1581… serial won't contain one). Never blocks —
-                // the dongle probe below is the real gate.
-                val modelHint = SerialResolution.modelHint(serial)
-                if (modelHint != null && modelHint !in MODELS_WITH_4G) {
-                    log("Note: model '$modelHint' isn't in the known-4G list, but a dongle check follows — trying anyway. If 4G doesn't activate, this aircraft may not accept the Cellular Dongle 2.")
-                }
-
-                // Guard 2 (authoritative): dongle pre-check. If the socket isn't
-                // connectable, no cellular module is attached — stop before
-                // writing 128 frames that cannot succeed.
-                if (!transport.is4gDonglePresent()) {
-                    update {
-                        copy(is4gBusy = false, fourGMessage = "4G dongle not detected. Connect a DJI Cellular Dongle 2 to the aircraft (Mini 4 Pro also needs its 4G mounting kit) and try again.")
-                    }
-                    log("4G activation aborted — 4G socket /duss/mb/0x205 not connectable (no dongle?)")
-                    return@runOnIO
-                }
-
-                val profile = Profiles.load4g(app, serial)
-                log("Loaded 4G profile: ${profile.frames.size} frames (serial: $serial, model: ${modelHint ?: "unknown"})")
-
-                // 4G uses Unix domain socket, not TCP
-                val success = transport.sendFramesUnix(
-                    frames = profile.frames,
-                    interFrameDelayMs = profile.interFrameDelay
-                ) { progress -> update { copy(busyProgress = progress) } }
-
-                if (success) {
-                    update {
-                        copy(
-                            is4gBusy = false,
-                            busyProgress = 0f,
-                            fourGMessage = "All activation frames written successfully — check 4G status on the aircraft."
-                        )
-                    }
-                    log("4G activation: all ${profile.frames.size} frames written successfully via Unix socket")
-                } else {
-                    update { copy(is4gBusy = false, fourGMessage = "4G apply failed — is the 4G dongle connected?") }
-                    log("4G activation failed — at least one frame write failed on the Unix socket")
-                }
-            } catch (e: Exception) {
-                log("4G activation error: ${e.message}")
-                update { copy(is4gBusy = false, fourGMessage = "4G error: ${e.message}") }
-            } finally {
-                endHardwareOp()
-            }
-        }
-    }
-
     // --- LED ---
 
     /**
@@ -687,8 +550,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * Requires DJI Fly running with the aircraft connected.
      *
      * Sends the LED command in 2 bursts of 5 writes each (10 total), with
-     * 100ms between writes — matching the reference app's pattern for
-     * reliability.
+     * 100ms between writes — the repeats cover a dropped frame on a busy link.
      *
      * **Does NOT hold HardwareLock.** The LED command targets port 40007
      * (camera/LED subsystem) while the FCC keepalive targets port 40009
@@ -702,7 +564,6 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * @param on true for LED ON, false for LED OFF
      */
     fun setLed(on: Boolean) {
-        if (!ActivationManager.isActivated(app)) return
         if (_state.value.isLedBusy) {
             log("LED busy — please wait.")
             return
@@ -723,8 +584,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 var anySuccess = false
 
                 // 2 connection bursts × 5 writes each = 10 total sends, with
-                // 100ms between writes and 100ms between bursts. Matches the
-                // reference app's reliability pattern.
+                // 100ms between writes and 100ms between bursts, so one dropped
+                // frame does not fail the command.
                 for (attempt in 0 until 2) {
                     if (attempt > 0) delay(100)
 
@@ -747,6 +608,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     update { copy(isLedBusy = false, ledStatus = "Failed — is DJI Fly running?") }
                     log("LED command failed — make sure DJI Fly is running with aircraft connected")
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log("LED error: ${e.message}")
                 update { copy(isLedBusy = false, ledStatus = "Error: ${e.message}") }
@@ -762,7 +625,6 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * (cmd_set=0, cmd_id=1). Uses sendAndReceive to capture the response.
      */
     fun queryDeviceInfo() {
-        if (!ActivationManager.isActivated(app)) return
         if (!isControllerReachable()) return
         if (!beginHardwareOp()) {
             log("Hardware busy — please wait for the current operation to finish.")
@@ -789,10 +651,15 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     log("Device info: no response")
                     return@runOnIO
                 }
-
                 val info = formatVersionResponse(response)
+                val firmware = firmwareVersionFrom(response)
+                if (firmware != null) {
+                    update { copy(aircraftFirmware = firmware) }
+                }
                 update { copy(isQueryingInfo = false, deviceInfo = info) }
                 log("Device info received: ${response.size} bytes")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log("Device info error: ${e.message}")
                 update { copy(isQueryingInfo = false, deviceInfo = "Error: ${e.message}") }
@@ -802,8 +669,95 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // --- FCC diagnostic ---
+
+    /**
+     * Runs one round of the FCC profile with a long ACK window and records,
+     * per frame, whether the target answered and with which result code.
+     * Also queries controller / aircraft versions so a report from a 0800
+     * aircraft can be compared with one from a 0900 aircraft.
+     *
+     * This DOES send the FCC frames (one round, over the DUML proxy so every
+     * reply can be recorded), just like Enable FCC, and reads the region back
+     * before and after. It does not change isFccEnabled — it is a measurement,
+     * not an apply.
+     */
+    fun runFccDiagnostic() {
+        if (!isControllerReachable()) return
+        if (!beginHardwareOp()) {
+            log("Hardware busy — stop the keepalive or wait for the current operation, then retry the diagnostic.")
+            return
+        }
+        update { copy(isRunningDiagnostic = true, diagnosticReport = "") }
+        log("Running FCC diagnostic...")
+
+        runOnIO {
+            try {
+                val builder = DumlBuilder()
+                // Read-only version inquiries (GENERAL 0x00/0x01).
+                // dst 0 = controller, 3 = aircraft flight controller, 9 = aircraft-side radio.
+                val versions = listOf(0 to "Controller", 3 to "Aircraft FC", 9 to "Aircraft radio").map { (dst, label) ->
+                    val frame = builder.buildFrame(
+                        DumlFrame(sender = 130, cmdType = 32, cmdSet = 0, cmdId = 1, dst = dst, payload = ByteArray(0))
+                    )
+                    val payload = transport.sendAndReceive(frame, 500)
+                    label to if (payload == null || payload.isEmpty()) "no response"
+                    else formatVersionResponse(payload).replace("\n\n", "\n").replace("\n", " | ")
+                }
+                val aircraftFirmwareFromDiagnostic = versions.firstOrNull { it.first == "Aircraft FC" }
+                    ?.second
+                    ?.substringAfter("Firmware: ", "")
+                    ?.substringBefore(" |")
+                    ?.trim()
+                    .orEmpty()
+                if (aircraftFirmwareFromDiagnostic.isNotEmpty()) {
+                    update { copy(aircraftFirmware = aircraftFirmwareFromDiagnostic) }
+                }
+                val regionBefore = transport.readRegion()?.let { "Region before: $it" } ?: "Region before: no response"
+                val linkMode = ApplyPolicy.describeLinkMode(WlmProbe.read())
+
+                val profile = Profiles.load(app, "fcc.json")
+                val report = transport.sendFramesDetailed(
+                    frames = profile.frames,
+                    rounds = 1,
+                    interFrameDelayMs = profile.interFrameDelay,
+                    readWindowMs = DIAGNOSTIC_ACK_WINDOW_MS,
+                    port = profile.port,
+                    waitForAck = true
+                )
+
+                val regionAfter = transport.readRegion()?.let { "Region after: $it" } ?: "Region after: no response"
+
+                val text = DiagnosticReport.format(
+                    appVersion = APP_VERSION,
+                    controllerModel = _state.value.controllerModel,
+                    port = transport.getDetectedPort(),
+                    aircraftSerial = _state.value.aircraftSerial,
+                    timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()),
+                    versions = versions + listOf(
+                        "Region readback" to if (regionBefore.contains("no response")) {
+                            regionAfter.substringAfter(": ")
+                        } else {
+                            regionBefore.substringAfter(": ") + " → " + regionAfter.substringAfter(": ")
+                        },
+                        "4G link mode" to linkMode
+                    ),
+                    report = report
+                )
+                update { copy(isRunningDiagnostic = false, diagnosticReport = text) }
+                log("FCC diagnostic done — ${report.summary()}")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("FCC diagnostic error: ${e.message}")
+                update { copy(isRunningDiagnostic = false, diagnosticReport = "Error: ${e.message}") }
+            } finally {
+                endHardwareOp()
+            }
+        }
+    }
+
     fun probeSerial() {
-        if (!ActivationManager.isActivated(app)) return
         if (!beginHardwareOp()) {
             log("Hardware busy — please wait for the current operation to finish.")
             return
@@ -814,18 +768,22 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             try {
                 // Active query first (fast, deterministic when the aircraft is
                 // linked), then a longer passive telemetry listen as a fallback.
-                var serial = transport.probeSerialActive(800)
+                var serial = transport.probeSerialActive(600)
                 if (serial.isEmpty()) {
-                    log("No reply to the serial query — listening for telemetry (up to 8s)...")
-                    serial = transport.probeSerial(8000)
+                    log("No reply to the serial query (tried aircraft FC and controller radio) — listening for telemetry (up to 5s)...")
+                    serial = transport.probeSerial(5000)
                 }
                 if (serial.isNotEmpty()) {
                     update { copy(aircraftSerial = serial) }
                     prefs.edit().putString("aircraft_serial", serial).apply()
                     log("Aircraft serial: $serial (cached)")
                 } else {
-                    log("No serial detected — power on and link the aircraft with the live view up, or enter it manually.")
+                    log("Aircraft S/N not detected (active query + 5s passive listen). Power on and link the aircraft with the live view up, or enter the serial manually.")
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("Serial probe error: ${e.message}")
             } finally {
                 update { copy(isProbingSerial = false) }
                 endHardwareOp()
@@ -841,37 +799,30 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         // The timestamp is saved ONLY on success — a failed check does NOT
         // consume the rate-limit window, so the user can retry immediately.
         val lastCheck = prefs.getLong("last_update_check", 0)
-        if (force) {
-            UpdateDiagnostics.clearResult(app)
-            update { copy(
-                updateDiagnosticSummary = "",
-                updateDiagnosticDetails = "",
-                updateDiagnosticFailure = false,
-                updateStage = UpdateStage.NONE
-            ) }
-        }
         val now = System.currentTimeMillis()
-        if (!force && now - lastCheck < 60 * 60 * 1000 && _state.value.updateChecked && _state.value.updateInfo != null) {
+        // Only skip when this process already holds the result: after a
+        // relaunch the ViewModel is new and has nothing to show, and skipping
+        // would display "Could not check for updates" instead of the update.
+        if (!force && _state.value.updateInfo != null && lastCheck > 0 && now - lastCheck in 0 until 60 * 60 * 1000) {
+            update { copy(isCheckingUpdate = false, updateChecked = true) }
             return
         }
-        update { copy(isCheckingUpdate = true, profileUpdateMessage = "") }
-        val language = _state.value.language
-        log(if (language == AppLanguage.TR) "DronePeak-FCC güncellemesi kontrol ediliyor..." else "Checking DronePeak-FCC updates...")
+        update { copy(isCheckingUpdate = true) }
+        log("Checking for updates...")
 
         runOnIO {
             val info = UpdateChecker.fetchLatest()
             if (info == null) {
                 // Don't save lastCheck on failure — let the user retry immediately.
                 update { copy(isCheckingUpdate = false, updateChecked = true) }
-                log(if (language == AppLanguage.TR) "Güncelleme kontrolü başarısız — internet yok veya GitHub erişilemiyor. Tekrar deneyebilirsin." else "Update check failed — no internet or GitHub unreachable. Tap Retry to try again.")
+                log("Update check failed — ${UpdateChecker.lastError.ifEmpty { "GitHub unreachable" }}. Tap Retry to try again.")
                 return@runOnIO
             }
 
             // Save the timestamp only on success.
             prefs.edit().putLong("last_update_check", System.currentTimeMillis()).apply()
 
-            val currentVersion = BuildConfig.VERSION_NAME
-            val isNewer = info.isNewerThan(currentVersion)
+            val isNewer = info.isNewerThan(APP_VERSION)
             update {
                 copy(
                     updateInfo = info,
@@ -881,417 +832,189 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 )
             }
             if (isNewer) {
-                log(if (language == AppLanguage.TR) "DronePeak-FCC güncellemesi var: v${info.version}" else "DronePeak-FCC update available: v${info.version}")
+                log("Update available: v${info.version}")
             } else {
-                log(if (language == AppLanguage.TR) "DronePeak-FCC güncel (v$currentVersion)" else "DronePeak-FCC is up to date (v$currentVersion)")
+                log("App is up to date (v$APP_VERSION)")
             }
         }
+    }
+
+    private var downloadedApk: java.io.File? = null
+    private var downloadedApkVersion: String? = null
+
+    /**
+     * Checks if the app can install packages. If not, opens the system
+     * Settings page for "Install unknown apps" so the user can grant it.
+     * Returns true if permission is already granted (proceed with download),
+     * false if we opened Settings (user needs to grant, then tap Download again).
+     */
+    fun ensureInstallPermission(): Boolean {
+        val pm = app.packageManager
+        if (android.os.Build.VERSION.SDK_INT >= 26 && !pm.canRequestPackageInstalls()) {
+            log("Install permission needed — opening Settings. Grant 'Install unknown apps' for FreeFCC, then tap Download again.")
+            val settingsIntent = android.content.Intent(
+                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES
+            ).apply {
+                data = android.net.Uri.parse("package:${app.packageName}")
+                flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            try {
+                app.startActivity(settingsIntent)
+            } catch (_: Exception) {
+                log("Settings page not available — you may need to install updates via SD card + FileManager.")
+            }
+            return false
+        }
+        return true
     }
 
     fun downloadUpdate() {
-        val info = _state.value.updateInfo ?: run {
-            log(if (_state.value.language == AppLanguage.TR) "Önce DronePeak-FCC güncelleme kontrolü yap." else "Check DronePeak-FCC updates first.")
-            return
-        }
-        if (_state.value.updateStage == UpdateStage.DOWNLOADING) return
-        if (info.downloadUrl.isBlank()) {
-            update {
-                copy(
-                    profileUpdateMessage = if (_state.value.language == AppLanguage.TR) {
-                        "Bu sürüm için indirilebilir APK bulunamadı."
-                    } else {
-                        "No downloadable APK was found for this version."
-                    }
-                )
-            }
-            log(if (_state.value.language == AppLanguage.TR) "Güncelleme APK'sı bulunamadı." else "Update APK missing.")
-            return
-        }
-        val language = _state.value.language
-        clearPendingUpdate(removeDownload = true)
-        UpdateDiagnostics.clearResult(app)
-        val download = UpdateChecker.startApkDownload(app, info)
-        if (download == null) {
-            UpdateDiagnostics.setResult(app, updateMessage("download_failed", language), true)
-            UpdateDiagnostics.record(app, "DOWNLOAD_START_FAILED version=${info.version}")
-            update {
-                copy(
-                    isDownloadingUpdate = false,
-                    isUpdateDownloaded = false,
-                    updateStage = UpdateStage.FAILED,
-                    profileUpdateMessage = updateMessage("download_failed", language)
-                )
-            }
-            log(if (language == AppLanguage.TR) "Güncelleme indirme başlatılamadı" else "Could not start update download")
-            return
-        }
-        persistPendingUpdate(download.first, download.second, info)
-        UpdateDiagnostics.record(app, "DOWNLOAD_STARTED id=${download.first} version=${info.version} file=${download.second.name}")
-        update {
-            copy(
-                isDownloadingUpdate = true,
-                updateDownloadProgress = 0f,
-                isUpdateDownloaded = false,
-                updateStage = UpdateStage.DOWNLOADING,
-                updateDiagnosticSummary = "",
-                updateDiagnosticDetails = "",
-                updateDiagnosticFailure = false,
-                profileUpdateMessage = if (language == AppLanguage.TR) "Güncelleme indiriliyor..." else "Downloading update..."
-            )
-        }
-        log(if (language == AppLanguage.TR) "Sistem güncelleme indirmesi başlatıldı: ${download.first}" else "System update download started: ${download.first}")
-        monitorPendingDownload()
-    }
-
-    fun downloadProfileUpdate() {
-        val info = _state.value.updateInfo ?: run {
-            log(if (_state.value.language == AppLanguage.TR) "Önce güncelleme kontrolü yap." else "Check updates first.")
-            return
-        }
+        val info = _state.value.updateInfo ?: return
         if (_state.value.isDownloadingUpdate) return
-        val language = _state.value.language
-        update {
-            copy(
-                isDownloadingUpdate = true,
-                updateDownloadProgress = 0f,
-                profileUpdateMessage = if (language == AppLanguage.TR) "Profil dosyaları indiriliyor..." else "Downloading profile files..."
-            )
-        }
-        log(if (language == AppLanguage.TR) "Profil dosyaları indiriliyor..." else "Downloading profile files...")
+        // The install permission is requested at install time, not here: on
+        // controllers that hide the "Install unknown apps" page, gating the
+        // download on it meant the update could never even be downloaded.
+        update { copy(isDownloadingUpdate = true, updateDownloadProgress = 0f, isUpdateDownloaded = false) }
+        log("Downloading update v${info.version}...")
 
         runOnIO {
-            val result = UpdateChecker.downloadProfiles(app, info) { progress ->
-                update { copy(updateDownloadProgress = progress) }
-            }
-            update {
-                copy(
-                    isDownloadingUpdate = false,
-                    updateDownloadProgress = if (result.success) 1f else 0f,
-                    profileUpdateMessage = if (result.success) {
-                        if (language == AppLanguage.TR) {
-                            "Profil dosyaları güncellendi (${result.updatedCount} dosya)."
-                        } else {
-                            "Profile files updated (${result.updatedCount} files)."
-                        }
-                    } else {
-                        if (language == AppLanguage.TR) {
-                            "Profil güncellemesi başarısız: ${result.message}. Bundled profiller kullanılmaya devam edecek."
-                        } else {
-                            "Profile update failed: ${result.message}. Bundled profiles remain active."
-                        }
-                    }
-                )
-            }
-            log(
-                if (result.success) {
-                    if (language == AppLanguage.TR) "Profil dosyaları güncellendi: ${result.updatedCount} dosya" else "Profile files updated: ${result.updatedCount} files"
-                } else {
-                    if (language == AppLanguage.TR) "Profil güncellemesi başarısız: ${result.message}" else "Profile update failed: ${result.message}"
+            var lastShown = -1
+            val file = UpdateChecker.downloadApk(app, info) { progress ->
+                // One UI update per percent, not one per 8 KB chunk.
+                val pct = (progress * 100).toInt()
+                if (pct != lastShown) {
+                    lastShown = pct
+                    update { copy(updateDownloadProgress = progress) }
                 }
-            )
+            }
+
+            if (file == null) {
+                update { copy(isDownloadingUpdate = false, updateDownloadProgress = 0f) }
+                log("Update download failed — ${UpdateChecker.lastError.ifEmpty { "check the controller's Wi-Fi connection" }}.")
+                return@runOnIO
+            }
+
+            downloadedApk = file
+            downloadedApkVersion = info.version
+            update { copy(isDownloadingUpdate = false, updateDownloadProgress = 1f, isUpdateDownloaded = true) }
+            log("Update downloaded — tap Install to apply")
         }
     }
 
     /** Re-downloads the update after a failed install. Resets the downloaded state first. */
     fun reDownloadUpdate() {
-        if (_state.value.updateStage == UpdateStage.DOWNLOADING) return
-        clearPendingUpdate(removeDownload = true)
-        update { copy(isUpdateDownloaded = false, updateStage = UpdateStage.NONE) }
+        if (_state.value.isDownloadingUpdate) return
+        downloadedApk = null
+        downloadedApkVersion = null
+        update { copy(isUpdateDownloaded = false) }
         downloadUpdate()
     }
 
-    fun cancelUpdateDownload() {
-        if (_state.value.updateStage != UpdateStage.DOWNLOADING) return
-        val language = _state.value.language
-        clearPendingUpdate(removeDownload = true)
-        UpdateDiagnostics.setResult(app, updateMessage("download_cancelled", language), false)
-        UpdateDiagnostics.record(app, "DOWNLOAD_CANCELLED")
-        update {
-            copy(
-                isDownloadingUpdate = false,
-                updateDownloadProgress = 0f,
-                isUpdateDownloaded = false,
-                updateStage = UpdateStage.NONE,
-                profileUpdateMessage = updateMessage("download_cancelled", language)
-            )
-        }
-        log(if (language == AppLanguage.TR) "Güncelleme indirmesi iptal edildi" else "Update download cancelled")
-    }
-
     fun installUpdate() {
-        val language = _state.value.language
-        if (_state.value.updateStage == UpdateStage.VERIFYING || _state.value.updateStage == UpdateStage.PREPARING_INSTALL) return
-        val apk = pendingApkFile() ?: run {
-            update {
-                copy(
-                    isUpdateDownloaded = false,
-                    updateStage = UpdateStage.FAILED,
-                    profileUpdateMessage = updateMessage("apk_missing", language)
-                )
-            }
-            log(if (language == AppLanguage.TR) "Kurulacak güncelleme dosyası bulunamadı" else "No downloaded update file found")
+        val file = downloadedApk ?: run {
+            log("No downloaded APK found — download first")
             return
         }
-        update {
-            copy(
-                updateStage = UpdateStage.VERIFYING,
-                profileUpdateMessage = TextCatalog.ui(language).preparingInstallation
-            )
+        val offeredVersion = _state.value.updateInfo?.version
+        if (offeredVersion != null && downloadedApkVersion != null && downloadedApkVersion != offeredVersion) {
+            // A newer release was found after this APK was downloaded.
+            // Installing the old file would silently downgrade the update path.
+            log("Downloaded APK is v$downloadedApkVersion, but v$offeredVersion is offered — download again")
+            downloadedApk = null
+            downloadedApkVersion = null
+            update { copy(isUpdateDownloaded = false) }
+            return
         }
-        UpdateDiagnostics.record(app, "INSTALL_REQUESTED version=${prefs.getString(updateVersionKey, "")}")
+        if (!file.exists()) {
+            log("Downloaded APK file missing — download again")
+            downloadedApk = null
+            update { copy(isUpdateDownloaded = false) }
+            return
+        }
+        update { copy(isBusy = true, message = "Preparing install...") }
         runOnIO {
-            val verificationError = runCatching { verifyDownloadedApk(apk) }.getOrElse {
-                UpdateDiagnostics.record(app, "VERIFY_EXCEPTION ${it.javaClass.simpleName}: ${it.message}")
-                "verification_failed"
-            }
-            if (verificationError != null) {
-                UpdateDiagnostics.setResult(app, updateMessage(verificationError, language), true)
-                update {
-                    copy(
-                        isUpdateDownloaded = false,
-                        updateStage = UpdateStage.FAILED,
-                        profileUpdateMessage = updateMessage(verificationError, language)
-                    )
+            try {
+                val pm = app.packageManager
+
+                // Check 1: does this app have permission to install packages?
+                // On Android 8+ the user must grant "Install unknown apps"
+                // per-app. The RC2 may hide this Settings page — if so, the
+                // user needs to install via SD card + FileManager instead.
+                // Without "Install unknown apps" the system installer shows its
+                // own prompt with a Settings shortcut, so launch it anyway rather
+                // than stopping here (some controllers hide that Settings page).
+                if (android.os.Build.VERSION.SDK_INT >= 26 && !pm.canRequestPackageInstalls()) {
+                    log("FreeFCC does not have 'Install unknown apps' yet — the installer will ask for it. If it cannot, install the APK from an SD card with a file manager.")
                 }
-                log("Update APK verification failed: $verificationError")
-                return@runOnIO
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !app.packageManager.canRequestPackageInstalls()) {
-                update {
-                    copy(
-                        updateStage = UpdateStage.NEEDS_INSTALL_PERMISSION,
-                        profileUpdateMessage = updateMessage("install_permission", language)
-                    )
-                }
-                UpdateDiagnostics.setResult(app, updateMessage("install_permission", language), false)
-                openInstallPermissionSettings(language)
-                return@runOnIO
-            }
-            update {
-                copy(
-                    updateStage = UpdateStage.PREPARING_INSTALL,
-                    profileUpdateMessage = TextCatalog.ui(language).preparingInstallation
-                )
-            }
-            val version = prefs.getString(updateVersionKey, "").orEmpty()
-            when (UpdateInstallCoordinator(app).start(apk, version)) {
-                InstallStartResult.STARTED -> update {
-                    copy(
-                        updateStage = UpdateStage.WAITING_FOR_ANDROID,
-                        profileUpdateMessage = TextCatalog.ui(language).waitingForAndroidApproval
-                    )
-                }
-                InstallStartResult.FAILED -> update {
-                    copy(
-                        updateStage = UpdateStage.FAILED,
-                        profileUpdateMessage = updateMessage("installer_unavailable", language)
-                    )
-                }
-            }
-        }
-    }
 
-    private fun openInstallPermissionSettings(language: AppLanguage) {
-        try {
-            app.startActivity(android.content.Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-                data = android.net.Uri.parse("package:${app.packageName}")
-                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            })
-            UpdateDiagnostics.record(app, "INSTALL_PERMISSION_SETTINGS_OPENED")
-            log(if (language == AppLanguage.TR) "Android kurulum izni ayarları açıldı" else "Opened Android install permission settings")
-        } catch (e: Exception) {
-            update {
-                copy(
-                    updateStage = UpdateStage.FAILED,
-                    profileUpdateMessage = updateMessage("installer_unavailable", language)
-                )
-            }
-            UpdateDiagnostics.setResult(app, updateMessage("installer_unavailable", language), true)
-            UpdateDiagnostics.record(app, "INSTALL_PERMISSION_SETTINGS_ERROR ${e.javaClass.simpleName}: ${e.message}")
-            log("Could not open install permission settings: ${e.javaClass.simpleName}: ${e.message}")
-        }
-    }
-
-    private fun restorePendingUpdate() {
-        val downloadId = prefs.getLong(updateDownloadIdKey, -1L)
-        if (downloadId <= 0L) return
-        runOnIO {
-            applyDownloadSnapshot(downloadId, UpdateChecker.queryApkDownload(app, downloadId, pendingApkFile()))
-        }
-    }
-
-    private fun restoreUpdateDiagnostics() {
-        val report = UpdateDiagnostics.report(app) ?: return
-        val stage = when (report.outcome) {
-            UpdateDiagnosticOutcome.FAILURE -> UpdateStage.FAILED
-            UpdateDiagnosticOutcome.WAITING_FOR_ANDROID -> UpdateStage.WAITING_FOR_ANDROID
-            UpdateDiagnosticOutcome.SUCCESS -> UpdateStage.COMPLETED
-            UpdateDiagnosticOutcome.INFO -> _state.value.updateStage
-        }
-        update {
-            copy(
-                updateStage = stage,
-                profileUpdateMessage = report.summary,
-                updateDiagnosticSummary = report.summary,
-                updateDiagnosticDetails = report.details.lineSequence().toList().takeLast(8).joinToString("\n"),
-                updateDiagnosticFailure = report.isFailure
-            )
-        }
-    }
-
-    private fun monitorPendingDownload() {
-        val downloadId = prefs.getLong(updateDownloadIdKey, -1L)
-        if (downloadId <= 0L) return
-        runOnIO {
-            while (prefs.getLong(updateDownloadIdKey, -1L) == downloadId) {
-                val snapshot = UpdateChecker.queryApkDownload(app, downloadId, pendingApkFile())
-                applyDownloadSnapshot(downloadId, snapshot)
-                if (snapshot.state != DownloadState.DOWNLOADING) return@runOnIO
-                delay(750)
-            }
-        }
-    }
-
-    private fun applyDownloadSnapshot(downloadId: Long, snapshot: DownloadSnapshot) {
-        if (prefs.getLong(updateDownloadIdKey, -1L) != downloadId) return
-        if (snapshot.state == DownloadState.READY && _state.value.updateStage in setOf(
-                UpdateStage.WAITING_FOR_ANDROID,
-                UpdateStage.COMPLETED,
-                UpdateStage.FAILED
-            )
-        ) return
-        val language = _state.value.language
-        when (snapshot.state) {
-            DownloadState.DOWNLOADING -> update {
-                copy(
-                    isDownloadingUpdate = true,
-                    isUpdateDownloaded = false,
-                    updateStage = UpdateStage.DOWNLOADING,
-                    updateDownloadProgress = snapshot.progress,
-                    profileUpdateMessage = if (language == AppLanguage.TR) "Güncelleme indiriliyor..." else "Downloading update..."
-                )
-            }
-            DownloadState.READY -> {
-                val apk = snapshot.file
-                val verificationError = if (apk == null) "apk_missing" else verifyDownloadedApk(apk)
-                if (verificationError == null) {
-                    UpdateDiagnostics.record(app, "DOWNLOAD_READY id=$downloadId file=${apk?.name}")
-                    update {
-                        copy(
-                            isDownloadingUpdate = false,
-                            isUpdateDownloaded = true,
-                            updateStage = UpdateStage.READY,
-                            updateDownloadProgress = 1f,
-                            profileUpdateMessage = updateMessage("ready", language)
-                        )
+                // Copy the APK to a location the installer can access.
+                // The RC2's package installer may not handle content:// URIs
+                // from app-private cacheDir (a known Android issue). Copying
+                // to the app-specific external directory is more reliable.
+                val externalDir = app.getExternalFilesDir(null)
+                val extFile = externalDir?.let { java.io.File(it, "updates/freefcc_update.apk") }
+                val installFile = if (extFile != null) {
+                    try {
+                        extFile.parentFile?.mkdirs()
+                        file.copyTo(extFile, overwrite = true)
+                        extFile
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        log("Could not copy APK to external storage: ${e.message}")
+                        file
                     }
-                    log(if (language == AppLanguage.TR) "Güncelleme indirildi ve doğrulandı: ${apk!!.name}" else "Update downloaded and verified: ${apk!!.name}")
                 } else {
-                    UpdateDiagnostics.setResult(app, updateMessage(verificationError, language), true)
-                    update {
-                        copy(
-                            isDownloadingUpdate = false,
-                            isUpdateDownloaded = false,
-                            updateStage = UpdateStage.FAILED,
-                            updateDownloadProgress = 0f,
-                            profileUpdateMessage = updateMessage(verificationError, language)
-                        )
-                    }
-                    log("Update download verification failed: $verificationError")
+                    log("External files directory unavailable — using the downloaded cache file.")
+                    file
                 }
-            }
-            DownloadState.FAILED -> {
-                UpdateDiagnostics.setResult(app, updateMessage("download_failed", language), true)
-                update {
-                    copy(
-                        isDownloadingUpdate = false,
-                        isUpdateDownloaded = false,
-                        updateStage = UpdateStage.FAILED,
-                        updateDownloadProgress = 0f,
-                        profileUpdateMessage = updateMessage("download_failed", language)
+
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    app, "${app.packageName}.fileprovider", installFile
+                )
+                val viewIntent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                            android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                }
+
+                // Check 2: does a package installer actually exist?
+                if (viewIntent.resolveActivity(pm) == null) {
+                    log("No package installer found. Sideload 01_PackageInstaller from the SD card, reboot, then retry.")
+                    update { copy(isBusy = false, message = "No installer. Sideload 01_PackageInstaller from SD card, reboot, retry.") }
+                    return@runOnIO
+                }
+
+                // Grant URI permission to all resolved installer activities —
+                // some OEM forks don't honor FLAG_GRANT_READ_URI_PERMISSION
+                // alone for the staging step.
+                val targets = pm.queryIntentActivities(viewIntent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+                for (info in targets) {
+                    app.grantUriPermission(
+                        info.activityInfo.packageName, uri,
+                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
                     )
                 }
-                log("Update download failed: ${snapshot.message}")
+
+                try {
+                    app.startActivity(viewIntent)
+                    log("Launching installer...")
+                    update { copy(isBusy = false, message = "Installer launched — follow the on-screen prompts.") }
+                } catch (e: android.content.ActivityNotFoundException) {
+                    log("No package installer on this device. Install via SD card + FileManager.")
+                    update { copy(isBusy = false, message = "No installer. Install via SD card + FileManager.") }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                    log("Install failed: ${e.message}")
+                    update { copy(isBusy = false, message = "Install failed: ${e.message}") }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("Install error: ${e.message}")
+                update { copy(isBusy = false, message = "Install error: ${e.message}") }
             }
-            DownloadState.NONE -> Unit
-        }
-    }
-
-    private fun persistPendingUpdate(downloadId: Long, apk: File, info: UpdateInfo) {
-        prefs.edit()
-            .putLong(updateDownloadIdKey, downloadId)
-            .putString(updateApkPathKey, apk.absolutePath)
-            .putString(updateVersionKey, info.version)
-            .putString(updateSha256Key, info.sha256.orEmpty())
-            .apply()
-    }
-
-    private fun clearPendingUpdate(removeDownload: Boolean) {
-        val downloadId = prefs.getLong(updateDownloadIdKey, -1L)
-        if (removeDownload) {
-            UpdateChecker.cancelApkDownload(app, downloadId)
-            pendingApkFile()?.takeIf { isUpdateFile(it) }?.let { file ->
-                runCatching { file.delete() }
-            }
-        }
-        prefs.edit()
-            .remove(updateDownloadIdKey)
-            .remove(updateApkPathKey)
-            .remove(updateVersionKey)
-            .remove(updateSha256Key)
-            .apply()
-    }
-
-    private fun pendingApkFile(): File? {
-        val path = prefs.getString(updateApkPathKey, null) ?: return null
-        return File(path).takeIf { isUpdateFile(it) }
-    }
-
-    private fun isUpdateFile(file: File): Boolean = runCatching {
-        val updatesDir = File(app.getExternalFilesDir(null), "updates").canonicalFile
-        val candidate = file.canonicalFile
-        candidate.parentFile == updatesDir && candidate.extension.equals("apk", ignoreCase = true)
-    }.getOrDefault(false)
-
-    /** Verifies the exact artifact before handing it to Android's package installer. */
-    @Suppress("DEPRECATION")
-    private fun verifyDownloadedApk(apk: File): String? {
-        if (!apk.isFile || apk.length() == 0L) return "apk_missing"
-        val expectedHash = prefs.getString(updateSha256Key, "").orEmpty()
-        if (expectedHash.isNotEmpty() && !UpdateChecker.sha256(apk).equals(expectedHash, ignoreCase = true)) {
-            return "verification_failed"
-        }
-        val archive = app.packageManager.getPackageArchiveInfo(apk.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
-            ?: return "verification_failed"
-        if (archive.packageName != app.packageName) return "verification_failed"
-        if (archive.versionName != prefs.getString(updateVersionKey, "")) return "verification_failed"
-        val installed = app.packageManager.getPackageInfo(app.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-        if (archive.longVersionCode <= installed.longVersionCode) return "verification_failed"
-        val archiveSigners = signerDigests(archive)
-        val installedSigners = signerDigests(installed)
-        if (archiveSigners.isEmpty() || installedSigners.isEmpty() || archiveSigners.intersect(installedSigners).isEmpty()) {
-            return "verification_failed"
-        }
-        return null
-    }
-
-    private fun signerDigests(packageInfo: android.content.pm.PackageInfo): Set<String> =
-        packageInfo.signingInfo?.apkContentsSigners?.map { signature ->
-            MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
-                .joinToString("") { "%02x".format(it) }
-        }?.toSet().orEmpty()
-
-    private fun updateMessage(key: String, language: AppLanguage): String {
-        val ui = TextCatalog.ui(language)
-        return when (key) {
-            "ready" -> ui.updateReadyToInstall
-            "install_permission" -> ui.installPermissionRequired
-            "installer_open" -> ui.installerOpen
-            "download_cancelled" -> ui.updateCancelled
-            "download_failed" -> ui.updateDownloadFailed
-            "verification_failed", "apk_missing" -> ui.updateVerificationFailed
-            "installer_unavailable" -> ui.installerUnavailable
-            else -> ui.updateDownloadFailed
         }
     }
 
@@ -1302,43 +1025,6 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         if (_state.value.isConnected) return true
         log("Connect to the controller first")
         return false
-    }
-
-    /**
-     * Resolves the aircraft serial for 4G, in priority order:
-     *   1. A manually-entered serial (always wins).
-     *   2. The serial from this session / a previous session (cache).
-     *   3. An active version/serial query to the aircraft.
-     *   4. A longer passive telemetry listen.
-     * The first non-empty result is cached in SharedPreferences.
-     */
-    private fun getOrProbeSerial(): String {
-        // 1. Manual serial takes priority — trust exactly what the user typed,
-        //    whatever the format (do NOT re-validate; they entered it on purpose).
-        val manual = prefs.getString("manual_aircraft_sn", "").orEmpty()
-        if (manual.isNotEmpty()) {
-            update { copy(aircraftSerial = manual) }
-            return manual
-        }
-
-        // 2. Cached from this or a previous session.
-        var serial = SerialResolution.pick("", _state.value.aircraftSerial,
-            prefs.getString("aircraft_serial", "").orEmpty())
-        if (serial.isNotEmpty()) {
-            update { copy(aircraftSerial = serial) }
-            return serial
-        }
-
-        // 3. Active query, then 4. longer passive listen.
-        log("Reading aircraft serial...")
-        serial = transport.probeSerialActive(800)
-        if (serial.isEmpty()) serial = transport.probeSerial(8000)
-        if (serial.isNotEmpty()) {
-            update { copy(aircraftSerial = serial) }
-            prefs.edit().putString("aircraft_serial", serial).apply()
-            log("Aircraft serial: $serial (cached)")
-        }
-        return serial
     }
 
     /**
@@ -1383,18 +1069,20 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                ((data[offset + 3].toLong() and 0xFF) shl 24)
     }
 
-    /** Formats a DJI firmware version uint32 as major.minor.patch.build. */
-    private fun formatVersion(version: Long): String {
-        val major = (version shr 24) and 0xFF
-        val minor = (version shr 16) and 0xFF
-        val patch = (version shr 8) and 0xFF
-        val build = version and 0xFF
-        return "$major.$minor.$patch.$build"
-    }
+    /**
+     * Formats a DJI firmware version uint32 the way DJI prints it:
+     * AA.BB.CCDD, e.g. 0x01000900 -> "01.00.0900".
+     */
+    private fun formatVersion(version: Long): String =
+        DiagnosticReport.formatDjiVersion(version)
+
+    /** Extracts the normalized firmware version from a VersionInquiry payload. */
+    private fun firmwareVersionFrom(payload: ByteArray): String? =
+        if (payload.size >= 26) formatVersion(readUInt32LE(payload, 22)) else null
 
     /** Atomically updates the state via a copy() block. */
     private fun update(block: AppState.() -> AppState) {
-        _state.value = _state.value.block()
+        _state.update { it.block() }
     }
 
     /** Adds a timestamped entry to the activity log (most recent first, max 50). */
@@ -1404,8 +1092,16 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         update { copy(logMessages = (listOf(entry) + logMessages).take(50)) }
     }
 
-    /** Launches a coroutine on Dispatchers.IO for network operations. */
+    /**
+     * Launches a coroutine on Dispatchers.IO for network operations.
+     *
+     * ATOMIC start: callers often take [HardwareLock] *before* calling this and
+     * release it in the block's finally. With the default start, a coroutine
+     * cancelled before it begins (screen closed in that instant) never runs
+     * its block, so the lock would stay held and the keepalive could never
+     * write again until the process died.
+     */
     private fun runOnIO(block: suspend () -> Unit) {
-        viewModelScope.launch(Dispatchers.IO) { block() }
+        viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.ATOMIC) { block() }
     }
 }

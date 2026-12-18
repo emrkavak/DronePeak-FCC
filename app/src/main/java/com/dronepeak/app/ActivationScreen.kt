@@ -44,9 +44,9 @@ import kotlinx.coroutines.launch
 /** Six visual cells are one editable field, preserving paste, deletion and accessibility. */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-internal fun ActivationScreen(state: AppState, activate: (String) -> Unit, clearError: () -> Unit,
-    setLanguage: (AppLanguage) -> Unit, exit: () -> Unit) {
-    val ui = TextCatalog.ui(state.language)
+internal fun ActivationScreen(language: AppLanguage, activationFailed: Boolean, activate: (String) -> Unit,
+    clearError: () -> Unit, setLanguage: (AppLanguage) -> Unit, exit: () -> Unit) {
+    val ui = TextCatalog.ui(language)
     val background = DP.Night
     val panel = DP.Surface
     val line = DP.Hairline
@@ -75,13 +75,13 @@ internal fun ActivationScreen(state: AppState, activate: (String) -> Unit, clear
             TextButton(onClick = exit, modifier = Modifier.heightIn(min = 48.dp)) { Text(ui.exit, color = muted) }
             Spacer(Modifier.weight(1f))
             Row(Modifier.clip(androidx.compose.foundation.shape.CircleShape).background(DP.Raised).padding(3.dp)) {
-                AppLanguage.entries.forEach { language ->
-                    val selected = state.language == language
+                AppLanguage.entries.forEach { option ->
+                    val selected = language == option
                     Box(Modifier.heightIn(min = 40.dp).widthIn(min = 52.dp)
                         .clip(androidx.compose.foundation.shape.CircleShape)
                         .background(if (selected) accent else Color.Transparent)
-                        .clickable { setLanguage(language) }, contentAlignment = Alignment.Center) {
-                        Text(language.shortName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+                        .clickable { setLanguage(option) }, contentAlignment = Alignment.Center) {
+                        Text(option.shortName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
                             color = if (selected) background else muted)
                     }
                 }
@@ -107,8 +107,8 @@ internal fun ActivationScreen(state: AppState, activate: (String) -> Unit, clear
                         fontSize = 20.sp, modifier = Modifier.weight(1f))
                     ShortcutSettings(ui)
                 }
-                Text(if (state.activationFailed) ui.activationError else ui.activationTiming,
-                    color = if (state.activationFailed) danger else muted, fontSize = 12.sp, lineHeight = 18.sp,
+                Text(if (activationFailed) ui.activationError else ui.activationTiming,
+                    color = if (activationFailed) danger else muted, fontSize = 12.sp, lineHeight = 18.sp,
                     modifier = Modifier.heightIn(min = 36.dp))
                 Column(Modifier.bringIntoViewRequester(bringIntoView), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(ui.activationCode, color = muted, fontSize = 11.sp, letterSpacing = 0.2.sp)
@@ -130,8 +130,8 @@ internal fun ActivationScreen(state: AppState, activate: (String) -> Unit, clear
                                     repeat(6) { index ->
                                         val active = focused && index == code.length.coerceAtMost(5)
                                         Box(Modifier.weight(1f).fillMaxHeight().background(DP.Raised, radius)
-                                            .border(if (active || state.activationFailed) 2.dp else 1.dp,
-                                                if (state.activationFailed) danger else if (active) accent else line, radius),
+                                            .border(if (active || activationFailed) 2.dp else 1.dp,
+                                                if (activationFailed) danger else if (active) accent else line, radius),
                                             contentAlignment = Alignment.Center) {
                                             Text(code.getOrNull(index)?.toString().orEmpty(), color = ink,
                                                 fontFamily = FontFamily.Monospace, fontSize = 24.sp)

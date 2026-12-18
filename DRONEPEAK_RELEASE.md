@@ -33,7 +33,8 @@ Resolve conflicts by preserving DronePeak-owned files and settings:
 - `app/src/main/java/com/dronepeak/app/TextCatalog.kt`: keep Turkish/English strings and language selector.
 - `app/src/main/java/com/dronepeak/app/UpdateChecker.kt`: keep DronePeak-FCC release repo as the APK update source.
 - `app/src/main/res/drawable/dronepeak_icon.png`: keep the DronePeak-FCC icon.
-- `app/src/main/AndroidManifest.xml`: keep app label `DronePeak-FCC`.
+- `app/src/main/AndroidManifest.xml`: keep app label `DronePeak-FCC` and keep `ActivationGateReceiver` as the only registered boot/package-replaced receiver — re-registering the core `BootReceiver` bypasses the TOTP activation gate.
+- `app/src/main/java/com/dronepeak/app/FccViewModel.kt` and `DumlTransport.kt` are upstream core files carrying a documented 4G strip: resolve from upstream, then re-apply the strip as pure deletion (`python3 tools/verify_upstream.py` must exit 0).
 
 Upstream profile JSON files under `app/src/main/assets/profiles/` can be merged normally unless a conflict needs manual review.
 
@@ -47,7 +48,7 @@ Use the upstream version plus a DronePeak-FCC suffix:
 1.5.4-dp.1
 ```
 
-Always increase `versionCode` for every APK that users may install over an older DronePeak-FCC build.
+Always increase `versionCode` for every APK that users may install over an older DronePeak-FCC build — in `app/build.gradle.kts` **and** in the hardcoded `versionCode` literal in `.github/workflows/release.yml`, which must match. The workflow fails the release at the verify step if the two disagree.
 
 ## Signing
 

@@ -2,20 +2,47 @@
 
 ## Kabul edilen işlevsel temel
 
-Kullanıcının talebi üzerine FCC/CE, keepalive, 4G, LED, cihaz bilgisi ve seri numarası işlemleri
-FreeFCC’nin `597157bd52120dfeb9677f79a8ad46b6027ce8dc` commit’ine eşitlendi.
+Kullanıcının talebi üzerine FCC/CE, keepalive, LED, cihaz bilgisi ve seri numarası işlemleri
+FreeFCC’nin `c1fe668b92f80d853d5f32e047296e1691590237` commit’ine (v1.6.3) eşitlendi. 4G aktivasyon özelliği
+tamamen çıkarıldı (aşağıya bakın).
 
 Korunan istisnalar:
 
 - DronePeak adı, `com.dronepeak.app`, mevcut tercihler deposu, sürüm ve imzalama yapılandırması.
 - Türkçe/İngilizce sunum. Upstream operasyon metinleri iş mantığında korunur; `TextCatalog` bunları yalnızca gösterirken çevirir.
-- DronePeak APK güncelleme/kurulum akışı, doğrulama ve tanılama. Profil güncellemeleri FreeFCC’den gelir; indirilen profilleri yükleyen mevcut depolama adaptörü korunur.
-- `SerialResolution` içindeki eşdeğer saf ifadeler JVM testleri için ayrılmıştır.
+- DronePeak APK güncelleme/kurulum akışı, doğrulama ve tanılama. Upstream v1.6.3 cihaz içi profil güncellemesini
+  kaldırdı; profil JSON’ları APK içinde gelir, ayrı profil indirme adaptörü yoktur.
+- TOTP aktivasyon kapısı: donanım işlemleri, boot otomatik başlatması ve keepalive yalnızca aktivasyondan sonra çalışır.
+- `SerialParser`, `ApplyPolicy`, `WlmProbe` gibi eşdeğer saf ifadeler JVM testleri için ayrılmıştır.
 
 Bu eşitleme önceki fork’a göre bilinçli işlevsel değişiklik içerir: DUML yanıtında ANY hedefe yönelik özel kabul ve
 telemetriyi ayıklayarak yanıt arama kaldırılmış, upstream’in yanıt okuma/routing doğrulaması ve `device_info.json`
-profili geri alınmıştır. Seri numarası ve 4G işlemleri de upstream yöntemiyle çalışır. Kaynak karşılaştırması
+profili geri alınmıştır. Seri numarası işlemleri upstream yöntemiyle çalışır. Kaynak karşılaştırması
 `tools/verify_upstream.py` ile tekrar edilebilir; gerçek donanımın çalıştığını kanıtlamaz.
+
+## v1.6.3 kabul edilen istisnalar
+
+Çekirdek (upstream-birebir) dosyalarda kabul edilen marka sızıntıları:
+
+- `FccKeepaliveService.kt:217` — bildirim başlığı `"FreeFCC"` (kullanıcıya görünür; çekirdek dosya birebir korunduğu için değiştirilmez).
+- `FccKeepaliveService.kt:52` — `WAKE_TAG = "FreeFCC:keepalive"` (yalnızca logcat; görünmez).
+- `themes.xml` / manifest — `Theme.FreeFCC` dahili tema adı (kullanıcıya görünmez).
+- `DiagnosticReport.kt:24` — rapor başlığı `"FreeFCC FCC diagnostic"` çekirdekte aynen kalır; gösterim, panoya
+  kopyalama ve paylaşma `TextCatalog.diagnosticReport` ile `"DronePeak-FCC"` olarak yeniden markalanır. Gövde
+  (frameler, ACK kodları, seriler) her dilde çekirdeğin ürettiği metin olarak kalır.
+- `FccViewModel.kt:955` — güncelleme APK’sı `updates/freefcc_update.apk` olarak hazırlanır ve dosya yöneticilerinde
+  `Android/data/com.dronepeak.app/files/updates/` altında kullanıcıya görünür. Çekirdek dosya birebir korunduğu
+  için yol değiştirilmez; yeniden adlandırmak parity’i bozar.
+
+4G çıkarma: `FccViewModel.kt` ve `DumlTransport.kt` içinde upstream v1.6.3’ün salt-okunur 4G link kontrolü
+(`fourGMessage`, `0x205`, `check4gLink`, `is4gDonglePresent`, `WLM_ABSTRACT`, `is4gBusy`, `fourGLinkMode`) tamamen
+silindi. Çıkarma saf silmedir; eklenen/değiştirilen satır parity hatasıdır. `4g.json`, `MODELS_WITH_4G`, 4G paneli
+ve TextCatalog 4G girdileri yoktur. Upstream’in tanılama raporundaki salt-okunur link-mode satırları (`WlmProbe`
+`0xe07`) çekirdek-birebir olarak korunur — bunlar aktivasyon özelliği değildir.
+
+Çekirdekte bizim derlemede bilinçli olarak ölü kalan yüzey (parity gereği aynen kalır, gelecekte "bağlamayın"):
+`AppState.aircraftFirmware`/`appliedVia` yazılır ama hiçbir sayfa görüntülemez; `FccViewModel.ensureInstallPermission()`
+(~:851) çağırıcısızdır — DronePeak `MainActivity` kurulum iznini kurulum anında kendisi ister.
 
 ## Görsel davranış
 
@@ -34,10 +61,14 @@ Ana kontrol ekranında hiçbir işlem kaydırma arkasına saklanmaz. Donanım me
 LED kumandası ayrı port kullandığından FCC kilidi sırasında açık kalır. Dokunma alanları en az 48dp, ana düğmeler
 56dp’dir. Uzun ikincil durum metinleri kendi alanlarında kaydırılabilir; büyük yazıda tam satır yüksekliği ayrılır.
 
-FCC/CE durumu yazılan komutu gösterir; hava aracı onayı olarak sunulmaz. 4G yazma tamamlandı mesajı hava aracında
-kontrol edilmesini ister. Upstream’de severity alanı bulunmadığı için metinler nötrdür; metinden renk çıkarılmaz.
+FCC/CE durumu yazılan komutu ve bölge geri okumasını gösterir; `ApplyPolicy` doğrulanmamış sonucu asla
+"aktif" olarak sunmaz. 4G aktivasyonu kaldırıldı; tanılamadaki link-mode satırları salt-okunur raporlamadır.
+Upstream’de severity alanı bulunmadığı için metinler nötrdür; metinden renk çıkarılmaz.
 
 ## Doğrulama ve önizlemeler
+
+Bu bölümdeki sayılar 2026-10-02 yenilemesine aittir. v1.6.3 birleştirmesinin güncel doğrulaması: 131 JVM testi
+(0 başarısızlık), `:app:lintDebug` 0 hata / 20 uyarı, `tools/verify_upstream.py` 28 PASS / 0 FAIL.
 
 - `assembleDebug`, `assembleRelease` ve `testDebugUnitTest`: başarılı; 30 test, 0 başarısızlık.
 - `:app:lintDebug`: 0 hata, 19 uyarı. Uyarılar SDK/dependency eskiliği, eski SDK koşulları, extraction rules ve mevcut launcher kaynaklarıyla ilgilidir.
@@ -81,7 +112,7 @@ Tam üretim ve şeffaflaştırma promptları [drone-prompt.txt](output/design/dr
 
 ## Authenticator activation adapter
 
-Version activation gates ViewModel entry points, boot startup and keepalive service startup/ticks. These checks are accepted adapters; DUML frame contents, transport, lock ownership and timing remain pinned. `tools/verify_upstream.py` strips only the exact activation checks before comparing hardware bodies. See ACTIVATION.md for setup and limitations.
+Version activation gates ViewModel entry points and boot autostart at DronePeak-owned call sites: `MainActivity` calls `viewModel.init()` only after activation, and `ActivationGateReceiver` (the registered boot/package-replaced receiver) checks `ActivationManager.isActivated` before starting the keepalive. The core `FccKeepaliveService` is upstream-verbatim and carries no activation checks — once started, its 2-second re-apply loop runs ungated by design. `tools/verify_upstream.py` proves full-file parity against the pinned upstream commit: it normalizes only the package rename, excludes DronePeak-owned files wholesale, and allows the documented 4G strip in `FccViewModel.kt` and `DumlTransport.kt`; it strips no activation checks because no core file contains any. DUML frame contents, transport, lock ownership and timing remain pinned. See ACTIVATION.md for setup and limitations.
 
 ## Floating shortcut
 
