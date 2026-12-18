@@ -30,9 +30,6 @@ profili geri alınmıştır. Seri numarası işlemleri upstream yöntemiyle çal
 - `DiagnosticReport.kt:24` — rapor başlığı `"FreeFCC FCC diagnostic"` çekirdekte aynen kalır; gösterim, panoya
   kopyalama ve paylaşma `TextCatalog.diagnosticReport` ile `"DronePeak-FCC"` olarak yeniden markalanır. Gövde
   (frameler, ACK kodları, seriler) her dilde çekirdeğin ürettiği metin olarak kalır.
-- İngilizce arayüzdeki işlem günlükleri: `TextCatalog.operationMessage` EN için upstream metnini ham döndürür
-  (`TextCatalog.kt:167`), dolayısıyla EN’de "FreeFCC" geçen operasyon satırları görünebilir (mevcut davranış;
-  yalnızca EN). TR yolu markayı değiştirir (`:171`).
 
 4G çıkarma: `FccViewModel.kt` ve `DumlTransport.kt` içinde upstream v1.6.3’ün salt-okunur 4G link kontrolü
 (`fourGMessage`, `0x205`, `check4gLink`, `is4gDonglePresent`, `WLM_ABSTRACT`, `is4gBusy`, `fourGLinkMode`) tamamen
