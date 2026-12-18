@@ -77,8 +77,9 @@ When conflicts occur, preserve DronePeak-owned files and settings:
 - `app/src/main/java/com/dronepeak/app/TextCatalog.kt`: keep Turkish/English language catalog.
 - `app/src/main/java/com/dronepeak/app/UpdateChecker.kt`: keep DronePeak-FCC GitHub Releases as the APK update source.
 - `app/src/main/res/drawable/dronepeak_icon.png`: keep DronePeak-FCC icon.
-- `app/src/main/AndroidManifest.xml`: keep app label `DronePeak-FCC`.
+- `app/src/main/AndroidManifest.xml`: keep app label `DronePeak-FCC` and keep `ActivationGateReceiver` as the only registered boot/package-replaced receiver — re-registering the core `BootReceiver` bypasses the TOTP activation gate.
 - `.github/workflows/release.yml`: keep signed DronePeak release publishing.
+- `FccViewModel.kt` and `DumlTransport.kt` are upstream core files carrying a documented 4G strip: resolve from upstream, then re-apply the strip as pure deletion (`python3 tools/verify_upstream.py` must exit 0).
 
 Profile JSON files under `app/src/main/assets/profiles/` can usually be merged from upstream unless a conflict needs manual review.
 
@@ -152,7 +153,7 @@ cp keystore.properties.example keystore.properties
 ./gradlew assembleDebug test
 ```
 
-2. Update `versionCode` and `versionName`; the app reads the displayed/current version from `BuildConfig.VERSION_NAME`.
+2. Update `versionCode` and `versionName` in `app/build.gradle.kts`, **and** the hardcoded `versionCode` literal in `.github/workflows/release.yml` — the workflow asserts the built `versionCode` equals that literal, so bumping only the Gradle file breaks the release at the verify step. The app reads the displayed/current version from `BuildConfig.VERSION_NAME`.
 
 3. Commit and push:
 
