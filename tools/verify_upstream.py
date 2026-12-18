@@ -55,6 +55,8 @@ DRONEPEAK_OWNED = frozenset({
     # DronePeak updater
     "UpdateChecker.kt", "UpdateDiagnostics.kt",
     "UpdateInstallCoordinator.kt", "UpdateInstallReceiver.kt",
+    # Prefs namespace migration at v1.6.3 (dronepeak -> freefcc)
+    "PrefsMigration.kt",
 })
 
 # Core files that may additionally show the documented 4G strip.
