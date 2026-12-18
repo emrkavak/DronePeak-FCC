@@ -5,7 +5,7 @@ package com.dronepeak.app
  * what can honestly be claimed about it.
  *
  * The frames always go over the DUML proxy, exactly like v1.5.x did. The
- * wireless-link datagram endpoint is the 4G module's socket:
+ * wireless-link datagram endpoint (/duss/mb/0x205) is the 4G module's socket:
  * region frames written there are not acknowledged and are not what the radio
  * reads, so it is never used for the region switch.
  *
